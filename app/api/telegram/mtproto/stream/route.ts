@@ -25,7 +25,7 @@ export async function GET(req: NextRequest) {
       msgId > 2_000_000_000
     ) {
       return NextResponse.json(
-        { error: 'Invalid MTProto stream parameters.' },
+        { error: 'Invalid stream parameters.' },
         { status: 400 }
       );
     }
@@ -36,10 +36,9 @@ export async function GET(req: NextRequest) {
       }
       return NextResponse.json(
         {
-          error:
-            'MTProto session is not active on the server. Reconnect in Channel Settings → 2GB+ Stream to play large videos.',
+          error: 'This video stream is currently unavailable. Please try again later.',
         },
-        { status: 401 }
+        { status: 503 }
       );
     }
 
@@ -75,8 +74,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         error: isTimeout
-          ? 'Connection to Telegram stream timed out. Click Retry Stream to resume.'
-          : msg || 'Unable to stream video via Telegram MTProto.',
+          ? 'Video stream timed out. Click Retry Stream to resume.'
+          : 'Unable to load this video stream right now.',
       },
       { status: isTimeout ? 504 : 502 }
     );

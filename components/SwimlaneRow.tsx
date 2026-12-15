@@ -2,16 +2,16 @@
 
 import React, { useRef } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { Swimlane, VideoItem, WatchProgressEntry } from '@/lib/telegram-parser';
+import { PublicVideoItem, Swimlane, WatchProgressEntry } from '@/lib/telegram-parser';
 import VideoCard from './VideoCard';
 
 interface SwimlaneRowProps {
-  swimlane: Swimlane;
+  swimlane: Swimlane<PublicVideoItem>;
   progressMap: Record<string, WatchProgressEntry>;
   myListIds: string[];
   showRanks?: boolean;
-  onPlay: (video: VideoItem) => void;
-  onShowDetails: (video: VideoItem) => void;
+  onPlay: (video: PublicVideoItem) => void;
+  onShowDetails: (video: PublicVideoItem) => void;
   onToggleMyList: (videoId: string) => void;
 }
 

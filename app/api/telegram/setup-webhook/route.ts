@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminRequest } from '@/lib/admin-auth';
 import {
   fetchTelegramWithRetry,
   getActiveBotToken,
@@ -19,6 +20,11 @@ import {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = requireAdminRequest(req);
+    if (!auth.ok) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
     if (!verifySameOriginRequest(req)) {
       return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 });
     }

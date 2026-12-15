@@ -1,16 +1,16 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, ExternalLink, Play, Plus, X } from 'lucide-react';
-import { VideoItem, isValidTelegramPostLink } from '@/lib/telegram-parser';
+import React, { useEffect } from 'react';
+import { Check, Play, Plus, X } from 'lucide-react';
+import { PublicVideoItem } from '@/lib/telegram-parser';
 import MediaPoster from './MediaPoster';
 
 interface DetailsModalProps {
-  video: VideoItem | null;
-  relatedVideos: VideoItem[];
+  video: PublicVideoItem | null;
+  relatedVideos: PublicVideoItem[];
   inMyList: boolean;
   onClose: () => void;
-  onPlay: (video: VideoItem) => void;
+  onPlay: (video: PublicVideoItem) => void;
   onToggleMyList: (videoId: string) => void;
 }
 
@@ -22,14 +22,9 @@ export default function DetailsModal({
   onPlay,
   onToggleMyList,
 }: DetailsModalProps) {
-  const [showRawCaption, setShowRawCaption] = useState(false);
-
   useEffect(() => {
     if (!video) return;
-    if (
-      video.sourceType === 'telegram-mtproto' &&
-      video.videoUrl.startsWith('/api/telegram/mtproto/stream')
-    ) {
+    if (video.videoUrl.startsWith('/api/telegram/mtproto/stream')) {
       const sep = video.videoUrl.includes('?') ? '&' : '?';
       fetch(`${video.videoUrl}${sep}warm=1`).catch(() => {});
     }
@@ -54,8 +49,6 @@ export default function DetailsModal({
       : video.episode !== undefined
       ? `Episode ${video.episode}`
       : null;
-
-  const safeTelegramLink = isValidTelegramPostLink(video.telegramLink) ? video.telegramLink : null;
 
   return (
     <div
@@ -93,8 +86,8 @@ export default function DetailsModal({
 
           <div className="absolute bottom-6 left-6 right-6 sm:left-8 sm:right-8">
             <p className="text-xs font-medium text-zinc-300 mb-1.5">
-              {video.channelName}
-              {video.telegramMessageId ? ` · Post #${video.telegramMessageId}` : ''}
+              {video.category}
+              {episodeLabel ? ` · ${episodeLabel}` : ''}
             </p>
             <h2 className="font-display text-2xl sm:text-4xl font-bold text-white tracking-tight text-balance mb-5">
               {video.title}
@@ -122,18 +115,6 @@ export default function DetailsModal({
                 )}
                 <span>{inMyList ? 'In My List' : 'My List'}</span>
               </button>
-
-              {safeTelegramLink && (
-                <a
-                  href={safeTelegramLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-zinc-200 hover:text-white text-sm font-medium rounded-md border border-white/15 hover:border-white/30 transition-colors"
-                >
-                  <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                  <span>Open Post</span>
-                </a>
-              )}
             </div>
           </div>
         </div>
@@ -180,12 +161,6 @@ export default function DetailsModal({
               <p className="text-sm sm:text-base text-zinc-200 leading-relaxed">
                 {video.synopsis}
               </p>
-
-              {video.playableNotice && (
-                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
-                  {video.playableNotice}
-                </div>
-              )}
             </div>
 
             <div className="space-y-2.5 text-xs leading-relaxed">
@@ -193,12 +168,8 @@ export default function DetailsModal({
                 <span className="text-zinc-500">Category: </span>
                 <span className="text-zinc-200">{video.category}</span>
               </p>
-              <p>
-                <span className="text-zinc-500">Channel: </span>
-                <span className="text-zinc-200">{video.channelName}</span>
-              </p>
               <p className="tabular-nums">
-                <span className="text-zinc-500">Uploaded: </span>
+                <span className="text-zinc-500">Added: </span>
                 <span className="text-zinc-200">{publishedDate}</span>
               </p>
               {video.tags.length > 0 && (
@@ -210,32 +181,11 @@ export default function DetailsModal({
             </div>
           </div>
 
-          {/* Collapsible Raw Telegram Caption */}
-          <div className="border-t border-white/10 pt-4">
-            <button
-              type="button"
-              onClick={() => setShowRawCaption((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors cursor-pointer"
-            >
-              <span>Original Telegram Caption</span>
-              {showRawCaption ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
-            {showRawCaption && (
-              <pre className="mt-2.5 whitespace-pre-wrap font-sans text-xs text-zinc-300 bg-[#08080A] border border-white/8 rounded-lg p-3.5 leading-relaxed">
-                {video.rawCaption}
-              </pre>
-            )}
-          </div>
-
-          {/* More Like This / Channel Playlist */}
+          {/* More Like This */}
           {relatedVideos.length > 0 && (
             <div className="border-t border-white/10 pt-5">
               <h3 className="font-display text-base font-semibold text-white mb-3.5">
-                More Like This from {video.channelName}
+                More Like This
               </h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                 {relatedVideos.slice(0, 6).map((rel) => (

@@ -8,13 +8,23 @@ import {
 } from './mtproto-client';
 import {
   ChannelConfig,
+  PublicVideoItem,
   VideoItem,
   formatDuration,
   formatFileSize,
   normalizeChannelInput,
   parsePublicChannelHtml,
   parseTelegramCaption,
+  sanitizeVideosForPublic,
 } from './telegram-parser';
+
+export function toPublicCatalogResponse(store: CatalogStoreState): {
+  videos: PublicVideoItem[];
+} {
+  return {
+    videos: sanitizeVideosForPublic(store.videos),
+  };
+}
 
 try {
   // Prefer IPv4 first so containers without working IPv6 routes don't hang on dual-stack Telegram hosts
@@ -669,7 +679,7 @@ export function telegramMessageToVideoItem(
 
   if (!media || !media.file_id) return null;
 
-  const channelTitle = msg.chat?.title || fallbackChannelTitle || 'Telegram Channel';
+  const channelTitle = msg.chat?.title || fallbackChannelTitle || 'TeleFlix';
   const rawCaption = msg.caption || msg.text || '';
   const parsed = parseTelegramCaption(rawCaption, media.file_name, 'Channel Uploads');
 

@@ -1,13 +1,15 @@
 'use client';
 
 import React from 'react';
+import { Search, X } from 'lucide-react';
 
 export type NavFilter = 'all' | 'series' | 'movies' | 'mylist';
 
 interface HeaderBarProps {
   activeNav: NavFilter;
   onSelectNav: (nav: NavFilter) => void;
-  onOpenConnect: () => void;
+  searchQuery: string;
+  onSearchChange: (q: string) => void;
   scrolled: boolean;
 }
 
@@ -21,7 +23,8 @@ const NAV_ITEMS: Array<{ id: NavFilter; label: string }> = [
 export default function HeaderBar({
   activeNav,
   onSelectNav,
-  onOpenConnect,
+  searchQuery,
+  onSearchChange,
   scrolled,
 }: HeaderBarProps) {
   return (
@@ -32,13 +35,14 @@ export default function HeaderBar({
           : 'bg-gradient-to-b from-black/90 via-black/50 to-transparent'
       }`}
     >
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-8">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-4 sm:gap-8">
         {/* Zone 1: Single-line Brand Wordmark */}
         <a
           href="#top"
           onClick={(e) => {
             e.preventDefault();
             onSelectNav('all');
+            onSearchChange('');
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-sm"
@@ -74,15 +78,30 @@ export default function HeaderBar({
           })}
         </nav>
 
-        {/* Zone 3: Single Primary Action */}
-        <div className="flex items-center shrink-0">
-          <button
-            type="button"
-            onClick={onOpenConnect}
-            className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#E50914] hover:bg-[#F6121D] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-          >
-            Connect Channel
-          </button>
+        {/* Zone 3: Viewer Search */}
+        <div className="relative w-44 sm:w-64 md:w-72 shrink-0">
+          <Search
+            className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder="Search titles, genres..."
+            aria-label="Search catalog"
+            className="w-full pl-9 pr-8 py-1.5 sm:py-2 bg-black/55 backdrop-blur-sm border border-white/15 rounded-md text-xs sm:text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-[#E50914] focus:bg-[#121216]"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => onSearchChange('')}
+              aria-label="Clear search"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </header>

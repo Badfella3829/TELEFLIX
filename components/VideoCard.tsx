@@ -2,18 +2,18 @@
 
 import React, { useRef } from 'react';
 import { Check, ChevronDown, Play, Plus } from 'lucide-react';
-import { VideoItem, WatchProgressEntry } from '@/lib/telegram-parser';
+import { PublicVideoItem, WatchProgressEntry } from '@/lib/telegram-parser';
 import MediaPoster from './MediaPoster';
 
 const warmedCardIds = new Set<string>();
 
 interface VideoCardProps {
-  video: VideoItem;
+  video: PublicVideoItem;
   progress?: WatchProgressEntry;
   inMyList: boolean;
   rank?: number;
-  onPlay: (video: VideoItem) => void;
-  onShowDetails: (video: VideoItem) => void;
+  onPlay: (video: PublicVideoItem) => void;
+  onShowDetails: (video: PublicVideoItem) => void;
   onToggleMyList: (videoId: string) => void;
 }
 
@@ -30,7 +30,6 @@ export default function VideoCard({
 
   const scheduleWarm = () => {
     if (
-      video.sourceType !== 'telegram-mtproto' ||
       warmedCardIds.has(video.id) ||
       !video.videoUrl.startsWith('/api/telegram/mtproto/stream')
     ) {

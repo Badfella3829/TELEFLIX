@@ -1,9 +1,7 @@
-export interface VideoItem {
+export interface PublicVideoItem {
   id: string;
-  telegramMessageId?: number;
   title: string;
   synopsis: string;
-  rawCaption: string;
   category: string;
   tags: string[];
   season?: number;
@@ -16,10 +14,15 @@ export interface VideoItem {
   fileSizeLabel?: string;
   thumbnailUrl: string;
   videoUrl: string;
+  publishedAt: string;
+}
+
+export interface VideoItem extends PublicVideoItem {
+  telegramMessageId?: number;
+  rawCaption: string;
   sourceType: 'demo' | 'telegram-public' | 'telegram-bot' | 'telegram-mtproto';
   telegramLink?: string;
   telegramFileId?: string;
-  publishedAt: string;
   channelName: string;
   playableNotice?: string;
 }
@@ -41,11 +44,11 @@ export interface WatchProgressEntry {
   updatedAt: string;
 }
 
-export interface Swimlane {
+export interface Swimlane<T extends PublicVideoItem = PublicVideoItem> {
   id: string;
   title: string;
   subtitle?: string;
-  videos: VideoItem[];
+  videos: T[];
 }
 
 export interface ParsedCaptionMetadata {
@@ -228,7 +231,7 @@ export function parseTelegramCaption(
     synopsisLines.join(' ').trim() ||
     (rawCaption.trim() && rawCaption.trim() !== title
       ? rawCaption.replace(/#[A-Za-z0-9_]+/g, '').trim()
-      : 'Streamed directly from your connected Telegram channel.');
+      : 'Stream in widescreen cinema quality.');
 
   // Infer category
   let category = fallbackCategory;
@@ -373,7 +376,7 @@ export function extractTelegramPostPath(telegramLink?: string): string | null {
 }
 
 export function getPlayableVideoUrl(
-  video: Pick<VideoItem, 'videoUrl' | 'sourceType' | 'telegramLink'>
+  video: Pick<VideoItem, 'videoUrl'> & Partial<Pick<VideoItem, 'sourceType' | 'telegramLink'>>
 ): string {
   const raw = (video.videoUrl || '').trim();
   if (raw.startsWith('/videos/') || raw.startsWith('/api/telegram/')) {
@@ -520,13 +523,44 @@ export function parsePublicChannelHtml(
   };
 }
 
-export function groupVideosIntoSwimlanes(
-  videos: VideoItem[],
+export function sanitizeVideoForPublic(video: VideoItem): PublicVideoItem {
+  const cleanSynopsis =
+    video.synopsis && !/\btelegram\b/i.test(video.synopsis)
+      ? video.synopsis
+      : 'Stream in widescreen cinema quality.';
+  const cleanCategory =
+    video.category === 'Channel Uploads' ? 'Featured' : video.category;
+
+  return {
+    id: video.id,
+    title: video.title,
+    synopsis: cleanSynopsis,
+    category: cleanCategory,
+    tags: video.tags,
+    season: video.season,
+    episode: video.episode,
+    year: video.year,
+    quality: video.quality,
+    durationSeconds: video.durationSeconds,
+    durationLabel: video.durationLabel,
+    fileSizeBytes: video.fileSizeBytes,
+    fileSizeLabel: video.fileSizeLabel,
+    thumbnailUrl: getProxiedThumbUrl(video.thumbnailUrl, video.telegramLink),
+    videoUrl: getPlayableVideoUrl(video),
+    publishedAt: video.publishedAt,
+  };
+}
+
+export function sanitizeVideosForPublic(videos: VideoItem[]): PublicVideoItem[] {
+  return videos.map(sanitizeVideoForPublic);
+}
+
+export function groupVideosIntoSwimlanes<T extends PublicVideoItem>(
+  videos: T[],
   progressMap: Record<string, WatchProgressEntry>,
-  myListIds: string[],
-  channelTitle: string
-): Swimlane[] {
-  const swimlanes: Swimlane[] = [];
+  myListIds: string[]
+): Swimlane<T>[] {
+  const swimlanes: Swimlane<T>[] = [];
 
   // 1. Continue Watching
   const continueWatching = videos
@@ -549,12 +583,12 @@ export function groupVideosIntoSwimlanes(
     });
   }
 
-  // 2. Latest Channel Uploads
+  // 2. Latest Releases
   if (videos.length > 0) {
     swimlanes.push({
       id: 'latest-uploads',
-      title: `Latest on ${channelTitle}`,
-      subtitle: `${videos.length} synced ${videos.length === 1 ? 'video' : 'videos'}`,
+      title: 'Latest Releases',
+      subtitle: `${videos.length} ${videos.length === 1 ? 'title' : 'titles'}`,
       videos: [...videos].sort((a, b) => b.publishedAt.localeCompare(a.publishedAt)),
     });
   }
@@ -571,7 +605,7 @@ export function groupVideosIntoSwimlanes(
   }
 
   // 4. Category Swimlanes
-  const byCategory = new Map<string, VideoItem[]>();
+  const byCategory = new Map<string, T[]>();
   for (const v of videos) {
     const bucket = byCategory.get(v.category) || [];
     bucket.push(v);

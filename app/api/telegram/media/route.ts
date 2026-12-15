@@ -24,14 +24,14 @@ export async function GET(req: NextRequest) {
     const kind = req.nextUrl.searchParams.get('kind') || 'video';
 
     if (!/^[A-Za-z0-9_-]{8,240}$/.test(fileId)) {
-      return NextResponse.json({ error: 'Invalid Telegram fileId' }, { status: 400 });
+      return NextResponse.json({ error: 'Invalid media identifier.' }, { status: 400 });
     }
 
     const botToken = getActiveBotToken();
     if (!botToken) {
       return NextResponse.json(
-        { error: 'Bot token is not configured on the server' },
-        { status: 401 }
+        { error: 'This video stream is currently unavailable.' },
+        { status: 503 }
       );
     }
 
@@ -72,9 +72,8 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         {
           error: isTooBig
-            ? 'This video exceeds Telegram’s 20 MB Bot API limit. Enable 2GB+ Stream (MTProto) in Channel Settings (or set TELEGRAM_BOT_API_URL) to stream full movies & episodes directly here.'
-            : desc,
-          ...(isTooBig ? { code: 'TELEGRAM_FILE_TOO_BIG' } : {}),
+            ? 'This video format is currently unavailable for direct playback.'
+            : 'Requested media could not be found.',
         },
         { status: isTooBig ? 413 : 404 }
       );
@@ -184,8 +183,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         error: timedOut
-          ? 'Timed out connecting to Telegram media stream'
-          : 'Unable to proxy Telegram media stream',
+          ? 'Timed out loading video stream.'
+          : 'Unable to load video stream right now.',
       },
       { status: timedOut ? 504 : 502 }
     );

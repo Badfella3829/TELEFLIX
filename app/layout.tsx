@@ -24,20 +24,20 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'TeleFlix — Telegram Channel Cinema Player',
+  title: 'TeleFlix — Cinema Streaming',
   description:
-    'Netflix-style streaming player automatically synced with your Telegram channel uploads, titles, captions, and metadata.',
+    'Widescreen cinema and series streaming player with instant playback, resume tracking, and personal watchlists.',
   openGraph: {
-    title: 'TeleFlix — Telegram Channel Cinema Player',
+    title: 'TeleFlix — Cinema Streaming',
     description:
-      'Netflix-style streaming player automatically synced with your Telegram channel uploads, titles, captions, and metadata.',
+      'Widescreen cinema and series streaming player with instant playback, resume tracking, and personal watchlists.',
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'TeleFlix — Telegram Channel Cinema Player',
+    title: 'TeleFlix — Cinema Streaming',
     description:
-      'Netflix-style streaming player automatically synced with your Telegram channel uploads, titles, captions, and metadata.',
+      'Widescreen cinema and series streaming player with instant playback, resume tracking, and personal watchlists.',
   },
 };
 

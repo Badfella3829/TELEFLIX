@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Check,
-  ExternalLink,
   Gauge,
   ListVideo,
   Loader2,
@@ -17,30 +16,27 @@ import {
   RotateCcw,
   RotateCw,
   Scaling,
-  Settings,
   SkipForward,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
-  VideoItem,
+  PublicVideoItem,
   WatchProgressEntry,
   formatDuration,
   getPlayableVideoUrl,
   getProxiedThumbUrl,
-  isValidTelegramPostLink,
 } from '@/lib/telegram-parser';
 import MediaPoster from './MediaPoster';
 
 interface VideoPlayerModalProps {
-  video: VideoItem | null;
-  queue: VideoItem[];
+  video: PublicVideoItem | null;
+  queue: PublicVideoItem[];
   savedProgress?: WatchProgressEntry;
   onClose: () => void;
-  onSelectVideo: (video: VideoItem) => void;
+  onSelectVideo: (video: PublicVideoItem) => void;
   onProgressUpdate: (videoId: string, currentTime: number, duration: number) => void;
-  onOpenConnect?: () => void;
 }
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -57,8 +53,7 @@ function VideoPlayerInner({
   onClose,
   onSelectVideo,
   onProgressUpdate,
-  onOpenConnect,
-}: Omit<VideoPlayerModalProps, 'video'> & { video: VideoItem }) {
+}: Omit<VideoPlayerModalProps, 'video'> & { video: PublicVideoItem }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const scrubBarRef = useRef<HTMLDivElement>(null);
@@ -104,11 +99,9 @@ function VideoPlayerInner({
     return `${baseStreamUrl}${sep}_retry=${retryCount}`;
   }, [baseStreamUrl, retryCount]);
   const posterUrl = useMemo(
-    () => getProxiedThumbUrl(video.thumbnailUrl, video.telegramLink),
-    [video.thumbnailUrl, video.telegramLink]
+    () => getProxiedThumbUrl(video.thumbnailUrl),
+    [video.thumbnailUrl]
   );
-
-  const safeTelegramLink = isValidTelegramPostLink(video.telegramLink) ? video.telegramLink : null;
 
   const nextVideo = useMemo(() => {
     if (queue.length <= 1) return null;
@@ -468,8 +461,7 @@ function VideoPlayerInner({
                 const videoEl = e.currentTarget;
                 const mediaErrCode = videoEl.error?.code;
                 const fallbackMsg =
-                  video.playableNotice ||
-                  'This video stream could not be decoded directly in browser preview.';
+                  'This video stream could not be decoded directly in your browser.';
                 setMediaError(fallbackMsg);
                 if (streamUrl.startsWith('/api/telegram/')) {
                   fetch(streamUrl, {
@@ -483,14 +475,14 @@ function VideoPlayerInner({
                         } | null;
                         if (data?.error) {
                           setMediaError(data.error);
-                        } else if (res.status === 401) {
+                        } else if (res.status === 401 || res.status === 503) {
                           setMediaError(
-                            'Telegram session expired on the server. Reconnect in Channel Settings to stream directly here.'
+                            'This video stream is temporarily unavailable. Please try again later.'
                           );
                         }
                       } else if (mediaErrCode === 3 || mediaErrCode === 4) {
                         setMediaError(
-                          'Your browser cannot decode this video codec (such as HEVC/H.265 or AC3 audio inside some Telegram files). Try an H.264/MP4 upload or view the original post in Telegram.'
+                          'Your browser cannot decode this video format or codec. Please try another browser or title.'
                         );
                       }
                     })
@@ -562,12 +554,11 @@ function VideoPlayerInner({
             <div className="absolute inset-0 flex items-center justify-center p-6">
               <div className="max-w-md w-full bg-[#121216]/95 border border-white/15 rounded-xl p-6 text-center space-y-4">
                 <h3 className="font-display text-lg font-semibold text-white">
-                  Unable to Stream Video Directly
+                  Unable to Play Video
                 </h3>
                 <p className="text-sm text-zinc-300 leading-relaxed">
                   {mediaError ||
-                    video.playableNotice ||
-                    'Telegram could not provide a browser-playable stream for this upload.'}
+                    'This video could not be played right now. Please try again or choose another title.'}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                   {streamUrl && (
@@ -584,34 +575,7 @@ function VideoPlayerInner({
                       <span>Retry Stream</span>
                     </button>
                   )}
-                  {onOpenConnect && (
-                    <button
-                      type="button"
-                      onClick={onOpenConnect}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-md border border-white/15 transition-colors cursor-pointer"
-                    >
-                      <Settings className="w-4 h-4" />
-                      <span>
-                        {(mediaError || '').includes('20 MB') || (mediaError || '').includes('MTProto')
-                          ? 'Enable 2GB+ Stream'
-                          : 'Channel Settings'}
-                      </span>
-                    </button>
-                  )}
                 </div>
-                {safeTelegramLink && (
-                  <div className="pt-1">
-                    <a
-                      href={safeTelegramLink}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>View original post in Telegram</span>
-                    </a>
-                  </div>
-                )}
               </div>
             </div>
           </div>
@@ -639,10 +603,9 @@ function VideoPlayerInner({
                 {video.title}
               </h2>
               <p className="text-xs text-zinc-300 truncate tabular-nums">
-                {video.channelName}
-                {episodeLabel ? ` · ${episodeLabel}` : ''}
-                {video.quality ? ` · ${video.quality}` : ''}
-                {video.fileSizeLabel ? ` · ${video.fileSizeLabel}` : ''}
+                {[video.category, episodeLabel, video.quality, video.fileSizeLabel]
+                  .filter(Boolean)
+                  .join(' · ')}
               </p>
             </div>
           </div>
@@ -700,16 +663,16 @@ function VideoPlayerInner({
           </div>
         )}
 
-        {/* Channel Episodes / Playlist Drawer */}
+        {/* Playlist Drawer */}
         {showQueueDrawer && (
           <aside
-            aria-label="Channel playback queue"
+            aria-label="Playback playlist"
             className="absolute top-16 right-4 sm:right-8 bottom-28 z-30 w-80 sm:w-96 max-w-[calc(100vw-2rem)] bg-[#141418]/95 backdrop-blur-md border border-white/15 rounded-xl flex flex-col overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between">
               <h3 className="font-display text-sm font-semibold text-white">
-                Channel Playlist ({queue.length})
+                Playlist ({queue.length})
               </h3>
               <button
                 type="button"
@@ -909,7 +872,7 @@ function VideoPlayerInner({
               >
                 {showNextPreview && (
                   <div className="absolute bottom-full right-0 mb-3 w-64 bg-[#141418] border border-white/15 rounded-lg p-2.5 shadow-2xl pointer-events-none">
-                    <p className="text-[11px] font-medium text-zinc-400 mb-1.5">Next Upload</p>
+                    <p className="text-[11px] font-medium text-zinc-400 mb-1.5">Up Next</p>
                     <div className="flex items-center gap-2.5">
                       <div className="w-16 aspect-video rounded overflow-hidden shrink-0 bg-black">
                         <MediaPoster
@@ -1007,7 +970,7 @@ function VideoPlayerInner({
             <button
               type="button"
               onClick={() => setShowQueueDrawer((prev) => !prev)}
-              aria-label="Toggle channel playlist"
+              aria-label="Toggle playlist"
               aria-expanded={showQueueDrawer}
               className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                 showQueueDrawer

@@ -204,7 +204,7 @@ export async function GET(req: NextRequest) {
 
     if (!hasValidPost && !hasValidUrl) {
       return NextResponse.json(
-        { error: 'Invalid Telegram public media parameters.' },
+        { error: 'Invalid media parameters.' },
         { status: 400 }
       );
     }
@@ -243,9 +243,7 @@ export async function GET(req: NextRequest) {
         }
         return NextResponse.json(
           {
-            error:
-              'This video exceeds Telegram’s 20 MB web preview limit. Connect 2GB+ Stream (MTProto) in Channel Settings to stream full movies and episodes directly here.',
-            code: 'TELEGRAM_WEB_STREAM_UNAVAILABLE',
+            error: 'This video is currently unavailable for direct web streaming.',
           },
           { status: 422 }
         );
@@ -254,7 +252,7 @@ export async function GET(req: NextRequest) {
 
     if (!targetUrl) {
       return NextResponse.json(
-        { error: 'No streamable Telegram media URL found for this post.' },
+        { error: 'Video stream not found.' },
         { status: 404 }
       );
     }
@@ -292,9 +290,7 @@ export async function GET(req: NextRequest) {
         }
         return NextResponse.json(
           {
-            error:
-              'This video exceeds Telegram’s 20 MB web preview limit. Connect 2GB+ Stream (MTProto) in Channel Settings to stream full movies and episodes directly here.',
-            code: 'TELEGRAM_WEB_STREAM_UNAVAILABLE',
+            error: 'This video is currently unavailable for direct web streaming.',
           },
           { status: 422 }
         );
@@ -303,7 +299,7 @@ export async function GET(req: NextRequest) {
 
     if (!mediaRes.ok && mediaRes.status !== 206) {
       return NextResponse.json(
-        { error: `Telegram CDN returned HTTP ${mediaRes.status}` },
+        { error: 'Unable to load upstream media stream.' },
         { status: 502 }
       );
     }
@@ -341,8 +337,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         error: timedOut
-          ? 'Timed out connecting to Telegram video stream.'
-          : 'Unable to proxy Telegram public media stream.',
+          ? 'Timed out loading video stream.'
+          : 'Unable to load video stream right now.',
       },
       { status: timedOut ? 504 : 502 }
     );

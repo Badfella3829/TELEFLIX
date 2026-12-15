@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdminRequest } from '@/lib/admin-auth';
 import {
   getSeedCatalog,
   hasActiveBotToken,
   readCatalogStore,
+  toPublicCatalogResponse,
   writeCatalogStore,
 } from '@/lib/channel-store';
 import { getMtprotoStatus, warmMtprotoVideosInBackground } from '@/lib/mtproto-client';
@@ -16,6 +18,15 @@ import {
 export async function GET(req: NextRequest) {
   try {
     const mode = req.nextUrl.searchParams.get('mode');
+    const isAdminRequest = req.nextUrl.searchParams.get('admin') === '1';
+
+    if (mode === 'demo' || isAdminRequest) {
+      const auth = requireAdminRequest(req);
+      if (!auth.ok) {
+        return NextResponse.json({ error: auth.error }, { status: auth.status });
+      }
+    }
+
     if (mode === 'demo') {
       const seed = getSeedCatalog();
       await writeCatalogStore(seed);
@@ -32,15 +43,19 @@ export async function GET(req: NextRequest) {
       void warmMtprotoVideosInBackground(store.videos);
     }
 
-    return NextResponse.json({
-      ...store,
-      hasBotToken: hasActiveBotToken(),
-      mtproto,
-    });
+    if (isAdminRequest) {
+      return NextResponse.json({
+        ...store,
+        hasBotToken: hasActiveBotToken(),
+        mtproto,
+      });
+    }
+
+    return NextResponse.json(toPublicCatalogResponse(store));
   } catch (error) {
     console.error('Failed to read catalog:', error);
     return NextResponse.json(
-      { error: 'Unable to load channel catalog' },
+      { error: 'Unable to load catalog right now.' },
       { status: 500 }
     );
   }
@@ -48,6 +63,11 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = requireAdminRequest(req);
+    if (!auth.ok) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
     if (!verifySameOriginRequest(req)) {
       return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 });
     }

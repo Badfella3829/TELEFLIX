@@ -2,31 +2,25 @@
 
 import React, { useEffect, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Info, Play, Plus } from 'lucide-react';
-import { VideoItem, WatchProgressEntry } from '@/lib/telegram-parser';
+import { PublicVideoItem, WatchProgressEntry } from '@/lib/telegram-parser';
 import MediaPoster from './MediaPoster';
 
 interface HeroBannerProps {
-  videos: VideoItem[];
-  channelTitle: string;
-  channelHandle: string;
+  videos: PublicVideoItem[];
   progressMap: Record<string, WatchProgressEntry>;
   myListIds: string[];
-  onPlay: (video: VideoItem) => void;
-  onShowDetails: (video: VideoItem) => void;
+  onPlay: (video: PublicVideoItem) => void;
+  onShowDetails: (video: PublicVideoItem) => void;
   onToggleMyList: (videoId: string) => void;
-  onOpenConnect: () => void;
 }
 
 export default function HeroBanner({
   videos,
-  channelTitle,
-  channelHandle,
   progressMap,
   myListIds,
   onPlay,
   onShowDetails,
   onToggleMyList,
-  onOpenConnect,
 }: HeroBannerProps) {
   const featured = videos.slice(0, 5);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -46,22 +40,13 @@ export default function HeroBanner({
     return (
       <section className="relative pt-28 pb-16 px-4 sm:px-8 max-w-[1440px] mx-auto">
         <div className="rounded-xl border border-white/10 bg-[#121216] p-8 sm:p-12 max-w-2xl">
-          <p className="text-xs font-medium text-zinc-400 mb-3">
-            Connected Channel · {channelTitle} ({channelHandle})
-          </p>
+          <p className="text-xs font-medium text-[#E50914] mb-2">TeleFlix Cinema</p>
           <h1 className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight text-balance mb-3">
-            No videos found in this channel yet
+            No titles available right now
           </h1>
-          <p className="text-sm sm:text-base text-zinc-400 leading-relaxed mb-6">
-            Upload a video to your Telegram channel or sync another public username, Bot Token, or 2GB+ stream session.
+          <p className="text-sm sm:text-base text-zinc-400 leading-relaxed">
+            New movies and series will appear here automatically as soon as they are published to the catalog.
           </p>
-          <button
-            type="button"
-            onClick={onOpenConnect}
-            className="px-5 py-2.5 text-sm font-semibold text-white bg-[#E50914] hover:bg-[#F6121D] rounded-md transition-colors cursor-pointer"
-          >
-            Configure Channel Sync
-          </button>
         </div>
       </section>
     );
@@ -91,7 +76,7 @@ export default function HeroBanner({
   return (
     <section
       id="top"
-      aria-label="Featured channel upload"
+      aria-label="Featured title"
       className="relative w-full min-h-[540px] sm:min-h-[600px] lg:min-h-[640px] flex items-end overflow-hidden"
     >
       {/* Full-bleed widescreen cinema backdrop */}
@@ -122,11 +107,7 @@ export default function HeroBanner({
             <span aria-hidden="true" className="mx-2 text-zinc-500">
               ·
             </span>
-            <span>{channelTitle}</span>
-            <span aria-hidden="true" className="mx-2 text-zinc-500">
-              ·
-            </span>
-            <span className="font-mono text-zinc-400">{channelHandle}</span>
+            <span>{video.category}</span>
           </p>
 
           <h1
