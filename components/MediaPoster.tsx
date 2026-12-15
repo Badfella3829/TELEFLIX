@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { Film } from 'lucide-react';
+import { getProxiedThumbUrl } from '@/lib/telegram-parser';
 
 interface MediaPosterProps {
   src: string;
@@ -16,9 +17,11 @@ export default function MediaPoster({
   title,
   className = 'w-full h-full object-cover',
 }: MediaPosterProps) {
-  const [failed, setFailed] = useState(false);
+  const resolvedSrc = getProxiedThumbUrl(src);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = !resolvedSrc || failedSrc === resolvedSrc;
 
-  if (!src || failed) {
+  if (failed) {
     return (
       <div
         className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-[#18181F] via-[#101015] to-[#1D0B0E] p-4 text-center select-none"
@@ -36,10 +39,10 @@ export default function MediaPoster({
 
   return (
     <img
-      src={src}
+      src={resolvedSrc}
       alt={alt}
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(resolvedSrc)}
       className={className}
     />
   );

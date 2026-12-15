@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  fetchTelegramWithRetry,
   getActiveBotToken,
   getActiveWebhookSecret,
   getTelegramBotApiBase,
+  isTimeoutOrNetworkError,
   setRuntimeBotToken,
   setRuntimeWebhookSecret,
 } from '@/lib/channel-store';
@@ -44,16 +46,19 @@ export async function POST(req: NextRequest) {
     const apiBase = getTelegramBotApiBase();
     const secret = getActiveWebhookSecret();
 
-    const tgRes = await fetch(`${apiBase}/bot${token}/setWebhook`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url: baseAppUrl,
-        allowed_updates: ['channel_post', 'edited_channel_post'],
-        ...(secret ? { secret_token: secret } : {}),
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
+    const tgRes = await fetchTelegramWithRetry(
+      `${apiBase}/bot${token}/setWebhook`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: baseAppUrl,
+          allowed_updates: ['channel_post', 'edited_channel_post'],
+          ...(secret ? { secret_token: secret } : {}),
+        }),
+      },
+      { timeoutMs: 20000, retries: 1 }
+    );
 
     const data = (await tgRes.json()) as { ok: boolean; description?: string };
     if (!data.ok) {
@@ -69,6 +74,17 @@ export async function POST(req: NextRequest) {
       message: 'Webhook registered! Any new video posted to your channel will auto-appear here.',
     });
   } catch (error) {
+    const timedOut = isTimeoutOrNetworkError(error);
+    if (timedOut) {
+      console.warn(
+        'Setup webhook upstream timeout/network issue:',
+        error instanceof Error ? error.message : String(error)
+      );
+      return NextResponse.json(
+        { error: 'Telegram webhook registration timed out. Please try again.' },
+        { status: 504 }
+      );
+    }
     console.error('Setup webhook error:', error);
     return NextResponse.json(
       { error: 'Failed to register Telegram webhook.' },

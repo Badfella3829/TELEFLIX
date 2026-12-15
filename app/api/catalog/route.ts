@@ -5,6 +5,7 @@ import {
   readCatalogStore,
   writeCatalogStore,
 } from '@/lib/channel-store';
+import { getMtprotoStatus } from '@/lib/mtproto-client';
 import {
   formatDuration,
   isValidSafeMediaUrl,
@@ -20,6 +21,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({
         ...seed,
         hasBotToken: hasActiveBotToken(),
+        mtproto: getMtprotoStatus(),
       });
     }
 
@@ -27,6 +29,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       ...store,
       hasBotToken: hasActiveBotToken(),
+      mtproto: getMtprotoStatus(),
     });
   } catch (error) {
     console.error('Failed to read catalog:', error);
@@ -107,6 +110,7 @@ export async function POST(req: NextRequest) {
       ...updated,
       imported: newItem,
       hasBotToken: hasActiveBotToken(),
+      mtproto: getMtprotoStatus(),
     });
   } catch (error) {
     console.error('Failed to add catalog post:', error);

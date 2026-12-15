@@ -16,7 +16,7 @@ export interface VideoItem {
   fileSizeLabel?: string;
   thumbnailUrl: string;
   videoUrl: string;
-  sourceType: 'demo' | 'telegram-public' | 'telegram-bot';
+  sourceType: 'demo' | 'telegram-public' | 'telegram-bot' | 'telegram-mtproto';
   telegramLink?: string;
   telegramFileId?: string;
   publishedAt: string;
@@ -29,7 +29,7 @@ export interface ChannelConfig {
   channelTitle: string;
   channelDescription: string;
   subscriberLabel?: string;
-  syncMode: 'demo' | 'public' | 'bot';
+  syncMode: 'demo' | 'public' | 'bot' | 'mtproto';
   lastSyncedAt: string;
 }
 
@@ -319,6 +319,59 @@ export function isValidSafeMediaUrl(url: string): boolean {
   }
 }
 
+export function isTelegramCdnUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return /(^|\.)(telesco\.pe|cdn-telegram\.org|telegram\.org|t\.me)$/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
+export function extractTelegramPostPath(telegramLink?: string): string | null {
+  if (!telegramLink) return null;
+  const match = telegramLink.match(
+    /^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/(?:s\/)?([A-Za-z0-9_]{4,32}\/\d{1,12})(?:[?#].*)?$/i
+  );
+  return match ? match[1] : null;
+}
+
+export function getPlayableVideoUrl(
+  video: Pick<VideoItem, 'videoUrl' | 'sourceType' | 'telegramLink'>
+): string {
+  const raw = (video.videoUrl || '').trim();
+  if (raw.startsWith('/videos/') || raw.startsWith('/api/telegram/')) {
+    return raw;
+  }
+
+  const postPath = extractTelegramPostPath(video.telegramLink);
+  if (video.sourceType === 'telegram-public' || isTelegramCdnUrl(raw)) {
+    const params = new URLSearchParams({ kind: 'video' });
+    if (postPath) params.set('post', postPath);
+    if (raw && isTelegramCdnUrl(raw)) params.set('url', raw);
+    if (postPath || (raw && isTelegramCdnUrl(raw))) {
+      return `/api/telegram/public-media?${params.toString()}`;
+    }
+  }
+
+  return raw;
+}
+
+export function getProxiedThumbUrl(thumbnailUrl: string, telegramLink?: string): string {
+  const raw = (thumbnailUrl || '').trim();
+  if (!raw || raw.startsWith('/posters/') || raw.startsWith('/api/telegram/')) {
+    return raw;
+  }
+  if (isTelegramCdnUrl(raw)) {
+    const params = new URLSearchParams({ kind: 'thumb', url: raw });
+    const postPath = extractTelegramPostPath(telegramLink);
+    if (postPath) params.set('post', postPath);
+    return `/api/telegram/public-media?${params.toString()}`;
+  }
+  return raw;
+}
+
 export function parsePublicChannelHtml(
   html: string,
   channelUsername: string
@@ -362,11 +415,15 @@ export function parsePublicChannelHtml(
     const postPath = postMatch ? postMatch[1] : `${cleanHandle}/${i + 1}`;
     const msgIdNum = Number.parseInt(postPath.split('/').pop() || '0', 10) || undefined;
 
-    const videoSrcMatch = block.match(/<video[^>]+src="([^"]+)"/i);
+    const videoSrcMatch =
+      block.match(/<video[^>]+src=["']([^"']+)["']/i) ||
+      block.match(/<video[^>]*>[\s\S]*?<source[^>]+src=["']([^"']+)["']/i);
     const rawVideoUrl = videoSrcMatch ? decodeHtmlEntities(videoSrcMatch[1]) : '';
     const videoUrl = isValidSafeMediaUrl(rawVideoUrl) ? rawVideoUrl : '';
 
-    const thumbMatch = block.match(/tgme_widget_message_video_thumb"[^>]*style="[^"]*background-image:url\('([^']+)'\)/i);
+    const thumbMatch = block.match(
+      /tgme_widget_message_video_thumb"[^>]*style=["'][^"']*background-image:\s*url\(["']?([^"')]+)["']?\)/i
+    );
     const rawThumbUrl = thumbMatch ? decodeHtmlEntities(thumbMatch[1]) : '';
     const thumbnailUrl = isValidSafeMediaUrl(rawThumbUrl) ? rawThumbUrl : '/posters/neon-monsoon.jpg';
 

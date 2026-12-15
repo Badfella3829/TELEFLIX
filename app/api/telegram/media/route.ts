@@ -1,5 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getActiveBotToken, getTelegramBotApiBase } from '@/lib/channel-store';
+import {
+  fetchTelegramWithRetry,
+  getActiveBotToken,
+  getTelegramBotApiBase,
+  isTimeoutOrNetworkError,
+  readCatalogStore,
+} from '@/lib/channel-store';
+import { getMtprotoStatus, streamMtprotoMessageMedia } from '@/lib/mtproto-client';
 
 interface TelegramFileResult {
   ok: boolean;
@@ -29,16 +36,47 @@ export async function GET(req: NextRequest) {
     }
 
     const apiBase = getTelegramBotApiBase();
-    const metaRes = await fetch(
+    const metaRes = await fetchTelegramWithRetry(
       `${apiBase}/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
-      { signal: AbortSignal.timeout(10000) }
+      {},
+      { timeoutMs: 20000, retries: 1 }
     );
     const metaData = (await metaRes.json()) as TelegramFileResult;
 
     if (!metaData.ok || !metaData.result?.file_path) {
+      const desc = metaData.description || 'Unable to locate Telegram media file';
+      const isTooBig = desc.toLowerCase().includes('file is too big');
+      if (isTooBig && getMtprotoStatus().connected) {
+        const store = await readCatalogStore({ skipAutoSync: true });
+        const matched = store.videos.find((v) => v.telegramFileId === fileId);
+        if (matched?.telegramMessageId && store.channel.channelHandle) {
+          const mtRes = await streamMtprotoMessageMedia({
+            channel: store.channel.channelHandle,
+            msgId: matched.telegramMessageId,
+            kind: kind === 'thumb' ? 'thumb' : 'video',
+            rangeHeader: req.headers.get('range'),
+            signal: req.signal,
+          });
+          if (Buffer.isBuffer(mtRes.body)) {
+            return new NextResponse(new Uint8Array(mtRes.body), {
+              status: mtRes.status,
+              headers: mtRes.headers,
+            });
+          }
+          return new NextResponse(mtRes.body, {
+            status: mtRes.status,
+            headers: mtRes.headers,
+          });
+        }
+      }
       return NextResponse.json(
-        { error: metaData.description || 'Unable to locate Telegram media file' },
-        { status: 404 }
+        {
+          error: isTooBig
+            ? 'This video exceeds Telegram’s 20 MB Bot API limit. Enable 2GB+ Stream (MTProto) in Channel Settings (or set TELEGRAM_BOT_API_URL) to stream full movies & episodes directly here.'
+            : desc,
+          ...(isTooBig ? { code: 'TELEGRAM_FILE_TOO_BIG' } : {}),
+        },
+        { status: isTooBig ? 413 : 404 }
       );
     }
 
@@ -51,10 +89,23 @@ export async function GET(req: NextRequest) {
       upstreamHeaders['Range'] = rangeHeader;
     }
 
-    const mediaRes = await fetch(fileUrl, {
-      headers: upstreamHeaders,
-      signal: AbortSignal.timeout(25000),
-    });
+    const connectController = new AbortController();
+    const connectTimer = setTimeout(() => {
+      connectController.abort(new DOMException('Telegram media connection timed out', 'TimeoutError'));
+    }, 25000);
+    const onClientAbort = () => connectController.abort();
+    req.signal.addEventListener('abort', onClientAbort, { once: true });
+
+    let mediaRes: Response;
+    try {
+      mediaRes = await fetch(fileUrl, {
+        headers: upstreamHeaders,
+        signal: connectController.signal,
+      });
+    } finally {
+      clearTimeout(connectTimer);
+      req.signal.removeEventListener('abort', onClientAbort);
+    }
 
     if (!mediaRes.ok && mediaRes.status !== 206) {
       return NextResponse.json(
@@ -64,9 +115,34 @@ export async function GET(req: NextRequest) {
     }
 
     const responseHeaders = new Headers();
-    const contentType =
-      mediaRes.headers.get('content-type') ||
-      (kind === 'thumb' ? 'image/jpeg' : 'video/mp4');
+    const rawContentType = (mediaRes.headers.get('content-type') || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const lowerPath = safeFilePath.toLowerCase();
+    let contentType = rawContentType;
+    if (contentType === 'video/x-matroska') {
+      contentType = 'video/webm';
+    } else if (contentType === 'video/quicktime') {
+      contentType = 'video/mp4';
+    }
+    if (
+      !contentType ||
+      contentType === 'application/octet-stream' ||
+      contentType === 'binary/octet-stream'
+    ) {
+      if (kind === 'thumb') {
+        contentType = lowerPath.endsWith('.png')
+          ? 'image/png'
+          : lowerPath.endsWith('.webp')
+          ? 'image/webp'
+          : 'image/jpeg';
+      } else if (lowerPath.endsWith('.webm') || lowerPath.endsWith('.mkv')) {
+        contentType = 'video/webm';
+      } else {
+        contentType = 'video/mp4';
+      }
+    }
     responseHeaders.set('Content-Type', contentType);
 
     const contentLength = mediaRes.headers.get('content-length');
@@ -84,10 +160,22 @@ export async function GET(req: NextRequest) {
       headers: responseHeaders,
     });
   } catch (error) {
-    console.error('Telegram media proxy error:', error);
+    const timedOut = isTimeoutOrNetworkError(error);
+    if (timedOut) {
+      console.warn(
+        'Telegram media proxy upstream timeout:',
+        error instanceof Error ? error.message : String(error)
+      );
+    } else {
+      console.error('Telegram media proxy error:', error);
+    }
     return NextResponse.json(
-      { error: 'Unable to proxy Telegram media stream' },
-      { status: 502 }
+      {
+        error: timedOut
+          ? 'Timed out connecting to Telegram media stream'
+          : 'Unable to proxy Telegram media stream',
+      },
+      { status: timedOut ? 504 : 502 }
     );
   }
 }

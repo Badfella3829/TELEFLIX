@@ -1,5 +1,7 @@
+import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { getMtprotoStatus, syncChannelViaMtproto } from './mtproto-client';
 import {
   ChannelConfig,
   VideoItem,
@@ -9,6 +11,51 @@ import {
   parsePublicChannelHtml,
   parseTelegramCaption,
 } from './telegram-parser';
+
+try {
+  // Prefer IPv4 first so containers without working IPv6 routes don't hang on dual-stack Telegram hosts
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore if unsupported in current runtime
+}
+
+export function isTimeoutOrNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === 'TimeoutError' ||
+    error.name === 'AbortError' ||
+    error.message.toLowerCase().includes('timeout') ||
+    error.message.toLowerCase().includes('fetch failed')
+  );
+}
+
+export async function fetchTelegramWithRetry(
+  url: string,
+  init: RequestInit = {},
+  options: { timeoutMs?: number; retries?: number } = {}
+): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? 20000;
+  const retries = options.retries ?? 1;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      lastError = error;
+      if (attempt < retries && isTimeoutOrNetworkError(error)) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw lastError;
+}
 
 export interface CatalogStoreState {
   channel: ChannelConfig;
@@ -244,6 +291,8 @@ export async function readCatalogStore(options?: { skipAutoSync?: boolean }): Pr
     const autoSynced = await syncChannelFromTelegram({
       channelInput: envChannelId,
       syncMode: hasActiveBotToken() ? 'bot' : 'public',
+      timeoutMs: 8000,
+      retries: 0,
     });
     if (autoSynced.ok) {
       return {
@@ -297,13 +346,53 @@ export type SyncChannelResult =
 export async function syncChannelFromTelegram(params: {
   channelInput?: string;
   botToken?: string;
-  syncMode?: 'public' | 'bot';
+  syncMode?: 'public' | 'bot' | 'mtproto';
+  timeoutMs?: number;
+  retries?: number;
 }): Promise<SyncChannelResult> {
   const rawChannelInput = (params.channelInput || process.env.TELEGRAM_CHANNEL_ID || '').trim();
   const normalized = normalizeChannelInput(rawChannelInput);
 
   if (!normalized.valid) {
     return { ok: false, error: normalized.error, status: 400 };
+  }
+
+  if (params.syncMode === 'mtproto') {
+    try {
+      if (!getMtprotoStatus().connected) {
+        return {
+          ok: false,
+          error: 'Connect your Telegram MTProto session first under the 2GB+ Stream tab.',
+          status: 400,
+        };
+      }
+      const mtSynced = await syncChannelViaMtproto(normalized.handle);
+      const nextState: CatalogStoreState = {
+        channel: mtSynced.channel,
+        videos: mtSynced.videos,
+      };
+      await writeCatalogStore(nextState);
+      return {
+        ok: true,
+        ...nextState,
+        syncNote:
+          mtSynced.videos.length > 0
+            ? `Synced ${mtSynced.videos.length} video${mtSynced.videos.length === 1 ? '' : 's'} from ${mtSynced.channel.channelTitle} with 2GB+ MTProto streaming.`
+            : `Connected to ${mtSynced.channel.channelTitle} via MTProto, but no video posts were found.`,
+        hasBotToken: hasActiveBotToken(),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'MTProto channel sync failed.';
+      const isTimeout = msg.toUpperCase().includes('TIMEOUT');
+      console.warn('MTProto sync warning:', msg);
+      return {
+        ok: false,
+        error: isTimeout
+          ? 'Telegram MTProto sync timed out. Please try again.'
+          : msg,
+        status: isTimeout ? 504 : 400,
+      };
+    }
   }
 
   const incomingToken = params.botToken?.trim();
@@ -320,6 +409,8 @@ export async function syncChannelFromTelegram(params: {
 
   const activeToken = getActiveBotToken();
   const useBotMode = params.syncMode === 'bot' || (normalized.isNumericId && Boolean(activeToken));
+  const timeoutMs = params.timeoutMs ?? 20000;
+  const retries = params.retries ?? 1;
 
   try {
     if (useBotMode) {
@@ -333,9 +424,10 @@ export async function syncChannelFromTelegram(params: {
       }
 
       const apiBase = getTelegramBotApiBase();
-      const chatRes = await fetch(
+      const chatRes = await fetchTelegramWithRetry(
         `${apiBase}/bot${activeToken}/getChat?chat_id=${encodeURIComponent(normalized.handle)}`,
-        { signal: AbortSignal.timeout(10000) }
+        {},
+        { timeoutMs, retries }
       );
       const chatData = (await chatRes.json()) as TelegramApiResponse<TelegramChatInfo>;
 
@@ -350,15 +442,18 @@ export async function syncChannelFromTelegram(params: {
       }
 
       const chat = chatData.result;
-      const updatesRes = await fetch(`${apiBase}/bot${activeToken}/getUpdates`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          limit: 100,
-          allowed_updates: ['channel_post', 'edited_channel_post'],
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
+      const updatesRes = await fetchTelegramWithRetry(
+        `${apiBase}/bot${activeToken}/getUpdates`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            limit: 100,
+            allowed_updates: ['channel_post', 'edited_channel_post'],
+          }),
+        },
+        { timeoutMs, retries }
+      );
 
       const updatesData = (await updatesRes.json()) as TelegramApiResponse<TelegramUpdate[]>;
       const existingStore = await readCatalogStore({ skipAutoSync: true });
@@ -397,13 +492,16 @@ export async function syncChannelFromTelegram(params: {
       let syncNote = `Connected to "${channelTitle}" via Bot API.`;
       if (mergedVideos.length === 0 && normalized.publicUrl) {
         try {
-          const pubRes = await fetch(normalized.publicUrl, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (compatible; TeleFlixSync/1.0)',
-              Accept: 'text/html',
+          const pubRes = await fetchTelegramWithRetry(
+            normalized.publicUrl,
+            {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; TeleFlixSync/1.0)',
+                Accept: 'text/html',
+              },
             },
-            signal: AbortSignal.timeout(8000),
-          });
+            { timeoutMs: Math.min(timeoutMs, 10000), retries: 0 }
+          );
           if (pubRes.ok) {
             const html = await pubRes.text();
             const parsedPublic = parsePublicChannelHtml(html, normalized.handle);
@@ -449,14 +547,17 @@ export async function syncChannelFromTelegram(params: {
       };
     }
 
-    const res = await fetch(normalized.publicUrl, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml',
+    const res = await fetchTelegramWithRetry(
+      normalized.publicUrl,
+      {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml',
+        },
       },
-      signal: AbortSignal.timeout(10000),
-    });
+      { timeoutMs, retries }
+    );
 
     if (!res.ok) {
       return {
@@ -503,13 +604,20 @@ export async function syncChannelFromTelegram(params: {
       hasBotToken: hasActiveBotToken(),
     };
   } catch (error) {
-    console.error('Telegram sync error:', error);
+    const timedOut = isTimeoutOrNetworkError(error);
+    if (timedOut) {
+      console.warn(
+        'Telegram sync upstream timeout/network issue:',
+        error instanceof Error ? error.message : String(error)
+      );
+    } else {
+      console.error('Telegram sync error:', error);
+    }
     return {
       ok: false,
-      error:
-        error instanceof Error && error.name === 'TimeoutError'
-          ? 'Telegram request timed out. Please try again.'
-          : 'Unable to sync with Telegram right now. Check your channel name or Bot Token.',
+      error: timedOut
+        ? 'Telegram request timed out. Please verify the channel is reachable and try again.'
+        : 'Unable to sync with Telegram right now. Check your channel name or Bot Token.',
       status: 502,
     };
   }
@@ -546,9 +654,13 @@ export function telegramMessageToVideoItem(
   msg: TelegramBotMessageLike,
   fallbackChannelTitle: string
 ): VideoItem | null {
-  const media =
-    msg.video ||
-    (msg.document && msg.document.mime_type?.startsWith('video/') ? msg.document : undefined);
+  const isVideoDoc = Boolean(
+    msg.document &&
+      (msg.document.mime_type?.startsWith('video/') ||
+        (msg.document.file_name &&
+          /\.(mp4|mkv|webm|mov|m4v|avi)$/i.test(msg.document.file_name)))
+  );
+  const media = msg.video || (isVideoDoc ? msg.document : undefined);
 
   if (!media || !media.file_id) return null;
 

@@ -15,12 +15,13 @@ import SwimlaneRow from './SwimlaneRow';
 import VideoCard from './VideoCard';
 import VideoPlayerModal from './VideoPlayerModal';
 import DetailsModal from './DetailsModal';
-import ChannelConnectModal from './ChannelConnectModal';
+import ChannelConnectModal, { ModalTab, MtprotoClientStatus } from './ChannelConnectModal';
 
 interface TeleFlixAppProps {
   initialChannel: ChannelConfig;
   initialVideos: VideoItem[];
   initialHasBotToken: boolean;
+  initialMtproto: MtprotoClientStatus;
 }
 
 const PROGRESS_STORAGE_KEY = 'teleflix_watch_progress_v1';
@@ -30,10 +31,12 @@ export default function TeleFlixApp({
   initialChannel,
   initialVideos,
   initialHasBotToken,
+  initialMtproto,
 }: TeleFlixAppProps) {
   const [channel, setChannel] = useState<ChannelConfig>(initialChannel);
   const [videos, setVideos] = useState<VideoItem[]>(initialVideos);
   const [hasBotToken, setHasBotToken] = useState<boolean>(initialHasBotToken);
+  const [mtprotoStatus, setMtprotoStatus] = useState<MtprotoClientStatus>(initialMtproto);
 
   const [activeNav, setActiveNav] = useState<NavFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -42,6 +45,7 @@ export default function TeleFlixApp({
   const [playingVideo, setPlayingVideo] = useState<VideoItem | null>(null);
   const [detailsVideo, setDetailsVideo] = useState<VideoItem | null>(null);
   const [isConnectOpen, setIsConnectOpen] = useState(false);
+  const [connectModalTab, setConnectModalTab] = useState<ModalTab>('public');
 
   const [progressMap, setProgressMap] = useState<Record<string, WatchProgressEntry>>({});
   const [myListIds, setMyListIds] = useState<string[]>([]);
@@ -140,6 +144,7 @@ export default function TeleFlixApp({
         setChannel(data.channel);
         setVideos(data.videos);
         setHasBotToken(Boolean(data.hasBotToken));
+        if (data.mtproto) setMtprotoStatus(data.mtproto);
         setStatusBanner(data.syncNote || `Synced ${data.videos.length} videos from ${data.channel.channelTitle}.`);
       } else {
         setStatusBanner(data.error || 'Could not refresh channel right now.');
@@ -452,6 +457,11 @@ export default function TeleFlixApp({
         onClose={() => setPlayingVideo(null)}
         onSelectVideo={(next) => setPlayingVideo(next)}
         onProgressUpdate={handleProgressUpdate}
+        onOpenConnect={() => {
+          setPlayingVideo(null);
+          setConnectModalTab('mtproto');
+          setIsConnectOpen(true);
+        }}
       />
 
       <DetailsModal
@@ -470,13 +480,17 @@ export default function TeleFlixApp({
 
       <ChannelConnectModal
         isOpen={isConnectOpen}
+        initialTab={connectModalTab}
         channel={channel}
         hasBotToken={hasBotToken}
+        mtprotoStatus={mtprotoStatus}
+        onMtprotoStatusChange={setMtprotoStatus}
         onClose={() => setIsConnectOpen(false)}
-        onCatalogUpdated={({ channel: nextCh, videos: nextVids, hasBotToken: nextBot, message }) => {
+        onCatalogUpdated={({ channel: nextCh, videos: nextVids, hasBotToken: nextBot, mtproto, message }) => {
           setChannel(nextCh);
           setVideos(nextVids);
           setHasBotToken(nextBot);
+          if (mtproto) setMtprotoStatus(mtproto);
           if (message) setStatusBanner(message);
         }}
       />

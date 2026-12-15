@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { syncChannelFromTelegram } from '@/lib/channel-store';
+import { getMtprotoStatus } from '@/lib/mtproto-client';
 
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
       channelInput?: string;
       botToken?: string;
-      syncMode?: 'public' | 'bot';
+      syncMode?: 'public' | 'bot' | 'mtproto';
     };
 
     const result = await syncChannelFromTelegram({
@@ -24,6 +25,7 @@ export async function POST(req: NextRequest) {
       videos: result.videos,
       syncNote: result.syncNote,
       hasBotToken: result.hasBotToken,
+      mtproto: getMtprotoStatus(),
     });
   } catch (error) {
     console.error('Telegram sync route error:', error);

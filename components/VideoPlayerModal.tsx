@@ -9,14 +9,22 @@ import {
   Minimize,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   RotateCw,
+  Settings,
   SkipForward,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import { VideoItem, WatchProgressEntry, formatDuration } from '@/lib/telegram-parser';
+import {
+  VideoItem,
+  WatchProgressEntry,
+  formatDuration,
+  getPlayableVideoUrl,
+  getProxiedThumbUrl,
+} from '@/lib/telegram-parser';
 import MediaPoster from './MediaPoster';
 
 interface VideoPlayerModalProps {
@@ -26,6 +34,7 @@ interface VideoPlayerModalProps {
   onClose: () => void;
   onSelectVideo: (video: VideoItem) => void;
   onProgressUpdate: (videoId: string, currentTime: number, duration: number) => void;
+  onOpenConnect?: () => void;
 }
 
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
@@ -42,6 +51,7 @@ function VideoPlayerInner({
   onClose,
   onSelectVideo,
   onProgressUpdate,
+  onOpenConnect,
 }: Omit<VideoPlayerModalProps, 'video'> & { video: VideoItem }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -59,8 +69,21 @@ function VideoPlayerInner({
   const [showHud, setShowHud] = useState(true);
   const [showQueueDrawer, setShowQueueDrawer] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState(0);
   const [upNextCancelled, setUpNextCancelled] = useState(false);
   const [hoverTime, setHoverTime] = useState<{ x: number; time: number } | null>(null);
+
+  const baseStreamUrl = useMemo(() => getPlayableVideoUrl(video), [video]);
+  const streamUrl = useMemo(() => {
+    if (!baseStreamUrl) return '';
+    if (retryCount === 0) return baseStreamUrl;
+    const sep = baseStreamUrl.includes('?') ? '&' : '?';
+    return `${baseStreamUrl}${sep}_retry=${retryCount}`;
+  }, [baseStreamUrl, retryCount]);
+  const posterUrl = useMemo(
+    () => getProxiedThumbUrl(video.thumbnailUrl, video.telegramLink),
+    [video.thumbnailUrl, video.telegramLink]
+  );
 
   const nextVideo = useMemo(() => {
     if (queue.length <= 1) return null;
@@ -158,7 +181,7 @@ function VideoPlayerInner({
 
   const togglePlay = () => {
     const el = videoRef.current;
-    if (!el || !video.videoUrl) return;
+    if (!el || !streamUrl) return;
     if (el.paused) {
       el.play().catch(() => {});
     } else {
@@ -239,12 +262,12 @@ function VideoPlayerInner({
     >
       {/* Video surface */}
       <div className="relative flex-1 flex items-center justify-center overflow-hidden bg-black">
-        {video.videoUrl && !mediaError ? (
+        {streamUrl && !mediaError ? (
           <video
             ref={videoRef}
-            key={video.id}
-            src={video.videoUrl}
-            poster={video.thumbnailUrl}
+            key={`${video.id}-${retryCount}`}
+            src={streamUrl}
+            poster={posterUrl}
             playsInline
             autoPlay
             preload="metadata"
@@ -310,18 +333,47 @@ function VideoPlayerInner({
                 onSelectVideo(nextVideo);
               }
             }}
-            onError={() => {
-              setMediaError(
+            onError={(e) => {
+              const videoEl = e.currentTarget;
+              const mediaErrCode = videoEl.error?.code;
+              const fallbackMsg =
                 video.playableNotice ||
-                  'This video stream could not be decoded directly in browser preview. Open the original Telegram post or stream via Bot API.'
-              );
+                'This video stream could not be decoded directly in browser preview.';
+              setMediaError(fallbackMsg);
+              if (streamUrl.startsWith('/api/telegram/')) {
+                fetch(streamUrl, {
+                  headers: { Range: 'bytes=0-1' },
+                  signal: AbortSignal.timeout(20000),
+                })
+                  .then(async (res) => {
+                    if (!res.ok && res.status !== 206) {
+                      const data = (await res.json().catch(() => null)) as { error?: string } | null;
+                      if (data?.error) {
+                        setMediaError(data.error);
+                      } else if (res.status === 401) {
+                        setMediaError(
+                          'Telegram session expired on the server. Reconnect in Channel Settings to stream directly here.'
+                        );
+                      }
+                    } else if (mediaErrCode === 3 || mediaErrCode === 4) {
+                      setMediaError(
+                        'Your browser cannot decode this video codec (such as HEVC/H.265 or AC3 audio inside some Telegram files). Try an H.264/MP4 upload or view the original post in Telegram.'
+                      );
+                    }
+                  })
+                  .catch(() => {});
+              } else if (mediaErrCode === 3 || mediaErrCode === 4) {
+                setMediaError(
+                  'Your browser could not decode this video format or codec.'
+                );
+              }
             }}
             className="w-full h-full object-contain max-h-screen cursor-pointer"
           />
         ) : (
           <div className="relative w-full h-full flex items-center justify-center">
             <MediaPoster
-              src={video.thumbnailUrl}
+              src={posterUrl}
               alt={video.title}
               title={video.title}
               className="w-full h-full object-cover opacity-35"
@@ -329,23 +381,54 @@ function VideoPlayerInner({
             <div className="absolute inset-0 flex items-center justify-center p-6">
               <div className="max-w-md w-full bg-[#121216]/95 border border-white/15 rounded-xl p-6 text-center space-y-4">
                 <h3 className="font-display text-lg font-semibold text-white">
-                  Direct Browser Preview Unavailable
+                  Unable to Stream Video Directly
                 </h3>
                 <p className="text-sm text-zinc-300 leading-relaxed">
                   {mediaError ||
                     video.playableNotice ||
-                    'Telegram omitted a web preview stream for this upload.'}
+                    'Telegram could not provide a browser-playable stream for this upload.'}
                 </p>
+                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                  {streamUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaError(null);
+                        setRetryCount((c) => c + 1);
+                      }}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#E50914] hover:bg-[#F6121D] text-white text-sm font-semibold rounded-md transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>Retry Stream</span>
+                    </button>
+                  )}
+                  {onOpenConnect && (
+                    <button
+                      type="button"
+                      onClick={onOpenConnect}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-md border border-white/15 transition-colors cursor-pointer"
+                    >
+                      <Settings className="w-4 h-4" />
+                      <span>
+                        {(mediaError || '').includes('20 MB') || (mediaError || '').includes('MTProto')
+                          ? 'Enable 2GB+ Stream'
+                          : 'Channel Settings'}
+                      </span>
+                    </button>
+                  )}
+                </div>
                 {video.telegramLink && (
-                  <a
-                    href={video.telegramLink}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#E50914] hover:bg-[#F6121D] text-white text-sm font-semibold rounded-md transition-colors"
-                  >
-                    <ExternalLink className="w-4 h-4" />
-                    <span>Open Video in Telegram</span>
-                  </a>
+                  <div className="pt-1">
+                    <a
+                      href={video.telegramLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>View original post in Telegram</span>
+                    </a>
+                  </div>
                 )}
               </div>
             </div>
