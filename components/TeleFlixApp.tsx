@@ -27,6 +27,37 @@ interface TeleFlixAppProps {
 const PROGRESS_STORAGE_KEY = 'teleflix_watch_progress_v1';
 const MY_LIST_STORAGE_KEY = 'teleflix_my_list_v1';
 
+function sanitizeProgressMap(raw: unknown): Record<string, WatchProgressEntry> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: Record<string, WatchProgressEntry> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      typeof k === 'string' &&
+      k.length <= 120 &&
+      v &&
+      typeof v === 'object' &&
+      typeof (v as WatchProgressEntry).currentTime === 'number' &&
+      typeof (v as WatchProgressEntry).duration === 'number' &&
+      typeof (v as WatchProgressEntry).percent === 'number'
+    ) {
+      const entry = v as WatchProgressEntry;
+      clean[k] = {
+        videoId: k,
+        currentTime: Math.max(0, entry.currentTime),
+        duration: Math.max(0, entry.duration),
+        percent: Math.min(100, Math.max(0, entry.percent)),
+        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : '',
+      };
+    }
+  }
+  return clean;
+}
+
+function sanitizeMyList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((id): id is string => typeof id === 'string' && id.length <= 120).slice(0, 500);
+}
+
 export default function TeleFlixApp({
   initialChannel,
   initialVideos,
@@ -52,17 +83,17 @@ export default function TeleFlixApp({
   const [isSyncingNow, setIsSyncingNow] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
-  // Hydrate persisted watch progress and My List
+  // Hydrate persisted watch progress and My List safely
   useEffect(() => {
     queueMicrotask(() => {
       try {
         const rawProgress = localStorage.getItem(PROGRESS_STORAGE_KEY);
         if (rawProgress) {
-          setProgressMap(JSON.parse(rawProgress) as Record<string, WatchProgressEntry>);
+          setProgressMap(sanitizeProgressMap(JSON.parse(rawProgress)));
         }
         const rawList = localStorage.getItem(MY_LIST_STORAGE_KEY);
         if (rawList) {
-          setMyListIds(JSON.parse(rawList) as string[]);
+          setMyListIds(sanitizeMyList(JSON.parse(rawList)));
         }
       } catch {
         // Ignore corrupt localStorage entries
@@ -84,7 +115,6 @@ export default function TeleFlixApp({
       const percent = Math.min(100, Math.max(0, (currentTime / duration) * 100));
       setProgressMap((prev) => {
         const existing = prev[videoId];
-        // Throttle storage writes to ~1.5s increments unless first update
         if (existing && Math.abs(existing.currentTime - currentTime) < 1.5 && percent < 95) {
           return prev;
         }
@@ -183,9 +213,9 @@ export default function TeleFlixApp({
     });
   }, [videos, activeNav, searchQuery, myListIds]);
 
-  const heroVideo = useMemo(() => {
-    if (filteredVideos.length > 0) return filteredVideos[0];
-    return videos[0] || null;
+  const heroVideos = useMemo(() => {
+    if (filteredVideos.length > 0) return filteredVideos;
+    return videos;
   }, [filteredVideos, videos]);
 
   const swimlanes = useMemo(() => {
@@ -209,14 +239,14 @@ export default function TeleFlixApp({
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
-          transition={{ duration: 0.3 }}
+          transition={{ duration: 0.25 }}
         >
           <HeroBanner
-            video={heroVideo}
+            videos={heroVideos}
             channelTitle={channel.channelTitle}
             channelHandle={channel.channelHandle}
-            inMyList={heroVideo ? myListIds.includes(heroVideo.id) : false}
-            progress={heroVideo ? progressMap[heroVideo.id] : undefined}
+            progressMap={progressMap}
+            myListIds={myListIds}
             onPlay={(v) => setPlayingVideo(v)}
             onShowDetails={(v) => setDetailsVideo(v)}
             onToggleMyList={handleToggleMyList}
@@ -227,7 +257,7 @@ export default function TeleFlixApp({
         {/* Channel Control & Search Toolbar */}
         <section
           aria-label="Channel sync and search controls"
-          className="border-b border-white/8 bg-[#0C0C10]"
+          className="border-y border-white/8 bg-[#0C0C10]"
         >
           <div className="max-w-[1440px] mx-auto px-4 sm:px-8 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="min-w-0">
@@ -264,7 +294,7 @@ export default function TeleFlixApp({
               <div className="flex md:hidden items-center gap-1 p-1 bg-[#121216] border border-white/8 rounded-lg">
                 {(
                   [
-                    { id: 'all', label: 'All' },
+                    { id: 'all', label: 'Home' },
                     { id: 'series', label: 'Series' },
                     { id: 'movies', label: 'Movies' },
                     { id: 'mylist', label: 'My List' },
@@ -327,7 +357,7 @@ export default function TeleFlixApp({
           </div>
         </section>
 
-        {/* Catalog Body: Swimlanes or Filtered Grid */}
+        {/* Catalog Body: Netflix Swimlanes or Filtered Grid */}
         <div className="py-6">
           {isFilteredGridMode ? (
             <section className="max-w-[1440px] mx-auto px-4 sm:px-8 py-4">
@@ -405,7 +435,7 @@ export default function TeleFlixApp({
           ) : swimlanes.length === 0 ? (
             <section className="max-w-[1440px] mx-auto px-4 sm:px-8 py-12 text-center">
               <p className="text-sm text-zinc-400">
-                No videos synced yet. Connect a public Telegram channel or Bot Token to load your catalog.
+                No videos synced yet. Connect a public Telegram channel, Bot Token, or 2GB+ stream session to load your catalog.
               </p>
             </section>
           ) : (
@@ -416,6 +446,7 @@ export default function TeleFlixApp({
                   swimlane={lane}
                   progressMap={progressMap}
                   myListIds={myListIds}
+                  showRanks={lane.id === 'latest-uploads' && lane.videos.length >= 3}
                   onPlay={(v) => setPlayingVideo(v)}
                   onShowDetails={(v) => setDetailsVideo(v)}
                   onToggleMyList={handleToggleMyList}
@@ -443,7 +474,7 @@ export default function TeleFlixApp({
               onClick={() => setIsConnectOpen(true)}
               className="text-zinc-400 hover:text-white transition-colors cursor-pointer"
             >
-              Channel & Webhook Settings
+              Channel &amp; Stream Settings
             </button>
           </div>
         </div>

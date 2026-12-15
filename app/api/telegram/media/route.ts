@@ -81,12 +81,22 @@ export async function GET(req: NextRequest) {
     }
 
     const safeFilePath = metaData.result.file_path.replace(/^\/+/, '');
+    if (
+      !safeFilePath ||
+      safeFilePath.includes('..') ||
+      !/^[A-Za-z0-9_./-]{1,260}$/.test(safeFilePath)
+    ) {
+      return NextResponse.json(
+        { error: 'Unsafe Telegram file path received.' },
+        { status: 502 }
+      );
+    }
     const fileUrl = `${apiBase}/file/bot${botToken}/${safeFilePath}`;
 
     const upstreamHeaders: Record<string, string> = {};
     const rangeHeader = req.headers.get('range');
-    if (rangeHeader) {
-      upstreamHeaders['Range'] = rangeHeader;
+    if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+      upstreamHeaders['Range'] = rangeHeader.trim();
     }
 
     const connectController = new AbortController();
@@ -100,6 +110,7 @@ export async function GET(req: NextRequest) {
     try {
       mediaRes = await fetch(fileUrl, {
         headers: upstreamHeaders,
+        redirect: 'error',
         signal: connectController.signal,
       });
     } finally {
@@ -161,13 +172,14 @@ export async function GET(req: NextRequest) {
     });
   } catch (error) {
     const timedOut = isTimeoutOrNetworkError(error);
+    const safeMsg = (error instanceof Error ? error.message : String(error)).replace(
+      /\b\d{6,14}:[A-Za-z0-9_-]{20,}\b/g,
+      '[REDACTED_BOT_TOKEN]'
+    );
     if (timedOut) {
-      console.warn(
-        'Telegram media proxy upstream timeout:',
-        error instanceof Error ? error.message : String(error)
-      );
+      console.warn('Telegram media proxy upstream timeout:', safeMsg);
     } else {
-      console.error('Telegram media proxy error:', error);
+      console.error('Telegram media proxy error:', safeMsg);
     }
     return NextResponse.json(
       {

@@ -151,8 +151,8 @@ async function fetchMediaStream(
     'User-Agent':
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
   };
-  if (rangeHeader) {
-    upstreamHeaders['Range'] = rangeHeader;
+  if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+    upstreamHeaders['Range'] = rangeHeader.trim();
   }
 
   const connectController = new AbortController();
@@ -163,10 +163,29 @@ async function fetchMediaStream(
   clientSignal.addEventListener('abort', onClientAbort, { once: true });
 
   try {
-    return await fetch(targetUrl, {
-      headers: upstreamHeaders,
-      signal: connectController.signal,
-    });
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop < 3; hop += 1) {
+      if (!isTelegramCdnUrl(currentUrl)) {
+        throw new Error('Blocked non-Telegram CDN target.');
+      }
+      const res = await fetch(currentUrl, {
+        headers: upstreamHeaders,
+        redirect: 'manual',
+        signal: connectController.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) return res;
+        const resolved = new URL(location, currentUrl).toString();
+        if (!isTelegramCdnUrl(resolved)) {
+          throw new Error('Blocked redirect outside Telegram CDN allowlist.');
+        }
+        currentUrl = resolved;
+        continue;
+      }
+      return res;
+    }
+    throw new Error('Too many upstream redirects.');
   } finally {
     clearTimeout(connectTimer);
     clientSignal.removeEventListener('abort', onClientAbort);

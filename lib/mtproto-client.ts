@@ -19,6 +19,7 @@ interface PendingPhoneAuth {
   apiHash: string;
   phoneNumber: string;
   phoneCodeHash: string;
+  failedAttempts: number;
   createdAt: number;
 }
 
@@ -28,6 +29,11 @@ interface CachedMtprotoMessage {
   fileSize: number;
   mimeType: string;
   fileName?: string;
+  fetchedAt: number;
+}
+
+interface CachedChunkEntry {
+  bytes: Buffer;
   fetchedAt: number;
 }
 
@@ -43,10 +49,20 @@ const globalMtproto = globalThis as typeof globalThis & {
   __teleflixMtprotoConnecting?: Promise<TelegramClient> | null;
   __teleflixMtprotoPendingAuth?: Map<string, PendingPhoneAuth>;
   __teleflixMtprotoMsgCache?: Map<string, CachedMtprotoMessage>;
+  __teleflixMtprotoChunkCache?: Map<string, CachedChunkEntry>;
+  __teleflixMtprotoChunkInflight?: Map<
+    string,
+    Promise<{ bytes: Buffer; client: TelegramClient; cached: CachedMtprotoMessage }>
+  >;
+  __teleflixMtprotoChunkCacheBytes?: number;
+  __teleflixMtprotoWarmedVideos?: Map<string, number>;
 };
 
 const MSG_CACHE_TTL_MS = 20 * 60 * 1000;
-const CHUNK_SIZE_BYTES = 512 * 1024; // 512 KB (exact Telegram upload.GetFile aligned chunk size)
+const CHUNK_CACHE_TTL_MS = 8 * 60 * 1000;
+const MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB sliding chunk cache
+const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB aligned chunk for fast Time-To-First-Byte & instant seeks
+const PREFETCH_AHEAD_CHUNKS = 3; // Pipeline 768 KB ahead after initial byte delivery
 
 function getPendingAuthMap(): Map<string, PendingPhoneAuth> {
   if (!globalMtproto.__teleflixMtprotoPendingAuth) {
@@ -60,6 +76,63 @@ function getMsgCache(): Map<string, CachedMtprotoMessage> {
     globalMtproto.__teleflixMtprotoMsgCache = new Map();
   }
   return globalMtproto.__teleflixMtprotoMsgCache;
+}
+
+function getChunkCache(): Map<string, CachedChunkEntry> {
+  if (!globalMtproto.__teleflixMtprotoChunkCache) {
+    globalMtproto.__teleflixMtprotoChunkCache = new Map();
+    globalMtproto.__teleflixMtprotoChunkCacheBytes = 0;
+  }
+  return globalMtproto.__teleflixMtprotoChunkCache;
+}
+
+function getInflightChunkMap(): Map<
+  string,
+  Promise<{ bytes: Buffer; client: TelegramClient; cached: CachedMtprotoMessage }>
+> {
+  if (!globalMtproto.__teleflixMtprotoChunkInflight) {
+    globalMtproto.__teleflixMtprotoChunkInflight = new Map();
+  }
+  return globalMtproto.__teleflixMtprotoChunkInflight;
+}
+
+function putCachedChunk(key: string, bytes: Buffer): void {
+  const cache = getChunkCache();
+  const existing = cache.get(key);
+  let totalBytes = globalMtproto.__teleflixMtprotoChunkCacheBytes || 0;
+  if (existing) {
+    totalBytes -= existing.bytes.length;
+    cache.delete(key);
+  }
+  totalBytes += bytes.length;
+  cache.set(key, { bytes, fetchedAt: Date.now() });
+
+  while (totalBytes > MAX_CHUNK_CACHE_BYTES && cache.size > 1) {
+    const oldestKey = cache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = cache.get(oldestKey);
+    if (oldest) totalBytes -= oldest.bytes.length;
+    cache.delete(oldestKey);
+  }
+  globalMtproto.__teleflixMtprotoChunkCacheBytes = Math.max(0, totalBytes);
+}
+
+function getCachedChunk(key: string): Buffer | null {
+  const cache = getChunkCache();
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > CHUNK_CACHE_TTL_MS) {
+    cache.delete(key);
+    globalMtproto.__teleflixMtprotoChunkCacheBytes = Math.max(
+      0,
+      (globalMtproto.__teleflixMtprotoChunkCacheBytes || 0) - entry.bytes.length
+    );
+    return null;
+  }
+  // Refresh LRU order
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.bytes;
 }
 
 export function getMtprotoCredentials(): {
@@ -166,6 +239,10 @@ export function clearMtprotoRuntime(): void {
   globalMtproto.__teleflixMtprotoMode = undefined;
   globalMtproto.__teleflixMtprotoEnvBypass = true;
   getMsgCache().clear();
+  getChunkCache().clear();
+  getInflightChunkMap().clear();
+  globalMtproto.__teleflixMtprotoChunkCacheBytes = 0;
+  globalMtproto.__teleflixMtprotoWarmedVideos?.clear();
 }
 
 function resetMtprotoSocketOnly(): void {
@@ -309,6 +386,7 @@ export async function sendMtprotoPhoneCode(params: {
       apiHash: params.apiHash,
       phoneNumber: cleanPhone,
       phoneCodeHash: result.phoneCodeHash,
+      failedAttempts: 0,
       createdAt: now,
     });
 
@@ -333,6 +411,12 @@ export async function completeMtprotoPhoneSignIn(params: {
   const map = getPendingAuthMap();
   const pending = map.get(params.authTokenId);
   if (!pending) {
+    throw new Error('Login session expired. Request a new Telegram OTP code.');
+  }
+
+  if (Date.now() - pending.createdAt > 10 * 60 * 1000) {
+    destroyClientSafely(pending.client).catch(() => {});
+    map.delete(params.authTokenId);
     throw new Error('Login session expired. Request a new Telegram OTP code.');
   }
 
@@ -363,16 +447,32 @@ export async function completeMtprotoPhoneSignIn(params: {
             error: 'Two-step verification is enabled. Enter your Telegram cloud password.',
           };
         }
-        await client.signInWithPassword(
-          { apiId, apiHash },
-          {
-            password: async () => params.password!,
-            onError: (e) => {
-              throw e;
-            },
+        try {
+          await client.signInWithPassword(
+            { apiId, apiHash },
+            {
+              password: async () => params.password!,
+              onError: (e) => {
+                throw e;
+              },
+            }
+          );
+        } catch (pwErr) {
+          pending.failedAttempts += 1;
+          if (pending.failedAttempts >= 5) {
+            destroyClientSafely(client).catch(() => {});
+            map.delete(params.authTokenId);
+            throw new Error('Too many invalid password attempts. Please request a new OTP code.');
           }
-        );
+          throw pwErr;
+        }
       } else {
+        pending.failedAttempts += 1;
+        if (pending.failedAttempts >= 5) {
+          destroyClientSafely(client).catch(() => {});
+          map.delete(params.authTokenId);
+          throw new Error('Too many invalid code attempts. Please request a new OTP code.');
+        }
         throw err;
       }
     }
@@ -935,7 +1035,7 @@ async function getCachedOrFetchMessage(
   return entry;
 }
 
-async function fetchAlignedDocChunk(params: {
+async function fetchAlignedDocChunkDirect(params: {
   client: TelegramClient;
   channel: string;
   msgId: number;
@@ -955,7 +1055,7 @@ async function fetchAlignedDocChunk(params: {
       const doc = activeCached.doc;
       const sender = await withTimeout(
         activeClient.getSender(activeDcId),
-        20000,
+        18000,
         'Connecting to Telegram media DC timed out (TIMEOUT).'
       );
       const location = new Api.InputDocumentFileLocation({
@@ -973,7 +1073,7 @@ async function fetchAlignedDocChunk(params: {
           }),
           sender
         ),
-        25000,
+        22000,
         'Downloading Telegram video chunk timed out (TIMEOUT).'
       );
 
@@ -1022,6 +1122,75 @@ async function fetchAlignedDocChunk(params: {
   }
 
   throw new Error('Unable to download Telegram video chunk.');
+}
+
+function getAlignedDocChunk(params: {
+  client: TelegramClient;
+  channel: string;
+  msgId: number;
+  cached: CachedMtprotoMessage;
+  alignedOffset: number;
+}): Promise<{
+  bytes: Buffer;
+  client: TelegramClient;
+  cached: CachedMtprotoMessage;
+}> {
+  const chunkKey = `${params.channel}:${params.msgId}:${params.alignedOffset}`;
+  const cachedBytes = getCachedChunk(chunkKey);
+  if (cachedBytes) {
+    return Promise.resolve({
+      bytes: cachedBytes,
+      client: params.client,
+      cached: params.cached,
+    });
+  }
+
+  const inflightMap = getInflightChunkMap();
+  const inflight = inflightMap.get(chunkKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const promise = fetchAlignedDocChunkDirect(params)
+    .then((res) => {
+      putCachedChunk(chunkKey, res.bytes);
+      return res;
+    })
+    .finally(() => {
+      inflightMap.delete(chunkKey);
+    });
+
+  inflightMap.set(chunkKey, promise);
+  return promise;
+}
+
+function warmAheadChunks(params: {
+  client: TelegramClient;
+  channel: string;
+  msgId: number;
+  cached: CachedMtprotoMessage;
+  nextOffset: number;
+  rangeEnd: number;
+  fileSize: number;
+}): void {
+  const maxEnd = Math.min(params.rangeEnd, params.fileSize - 1);
+  let aligned = Math.floor(params.nextOffset / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES;
+  for (let i = 0; i < PREFETCH_AHEAD_CHUNKS; i += 1) {
+    if (aligned > maxEnd || aligned >= params.fileSize) break;
+    const key = `${params.channel}:${params.msgId}:${aligned}`;
+    if (!getCachedChunk(key) && !getInflightChunkMap().has(key)) {
+      getAlignedDocChunk({
+        client: params.client,
+        channel: params.channel,
+        msgId: params.msgId,
+        cached: params.cached,
+        alignedOffset: aligned,
+      }).catch(() => {
+        // Ignore background prefetch errors; active pull() handles retries cleanly
+      });
+    }
+    aligned += CHUNK_SIZE_BYTES;
+  }
 }
 
 export async function streamMtprotoMessageMedia(params: {
@@ -1115,13 +1284,13 @@ export async function streamMtprotoMessageMedia(params: {
 
   const contentLength = end - start + 1;
 
-  // Pre-fetch the first chunk BEFORE returning HTTP 200/206 so any Telegram error surfaces cleanly as JSON instead of an empty 206 stream
+  // Pre-fetch ONLY the first 256 KB chunk BEFORE returning HTTP 200/206 so TTFB is as fast as possible
   let remaining = contentLength;
   let currentOffset = start;
   const firstAlignedOffset = Math.floor(currentOffset / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES;
   const firstSkip = currentOffset - firstAlignedOffset;
 
-  const firstRes = await fetchAlignedDocChunk({
+  const firstRes = await getAlignedDocChunk({
     client,
     channel: params.channel,
     msgId: params.msgId,
@@ -1151,89 +1320,183 @@ export async function streamMtprotoMessageMedia(params: {
   let firstPushed = false;
   let closed = false;
 
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (closed || params.signal.aborted) {
-        closed = true;
-        return;
-      }
-
-      if (!firstPushed) {
-        firstPushed = true;
-        if (firstSlice.length > 0) {
-          controller.enqueue(new Uint8Array(firstSlice));
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        if (closed || params.signal.aborted) {
+          closed = true;
+          return;
         }
-        if (remaining <= 0 || firstRes.bytes.length < CHUNK_SIZE_BYTES) {
+
+        if (!firstPushed) {
+          firstPushed = true;
+          if (firstSlice.length > 0) {
+            controller.enqueue(new Uint8Array(firstSlice));
+          }
+          if (remaining <= 0 || firstRes.bytes.length < CHUNK_SIZE_BYTES) {
+            closed = true;
+            try {
+              controller.close();
+            } catch {
+              // ignore
+            }
+          } else {
+            // Start non-blocking read-ahead ONLY after chunk #0 has been sent to the browser
+            warmAheadChunks({
+              client,
+              channel: params.channel,
+              msgId: params.msgId,
+              cached,
+              nextOffset: firstAlignedOffset + CHUNK_SIZE_BYTES,
+              rangeEnd: end,
+              fileSize,
+            });
+          }
+          return;
+        }
+
+        if (remaining <= 0) {
           closed = true;
           try {
             controller.close();
           } catch {
             // ignore
           }
-        }
-        return;
-      }
-
-      if (remaining <= 0) {
-        closed = true;
-        try {
-          controller.close();
-        } catch {
-          // ignore
-        }
-        return;
-      }
-
-      try {
-        const alignedOffset = Math.floor(currentOffset / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES;
-        const skip = currentOffset - alignedOffset;
-        const chunkRes = await fetchAlignedDocChunk({
-          client,
-          channel: params.channel,
-          msgId: params.msgId,
-          cached,
-          alignedOffset,
-        });
-        client = chunkRes.client;
-        cached = chunkRes.cached;
-
-        if (closed || params.signal.aborted) return;
-
-        const available = chunkRes.bytes.subarray(skip);
-        if (available.length === 0) {
-          closed = true;
-          controller.close();
           return;
         }
 
-        const slice = available.length > remaining ? available.subarray(0, remaining) : available;
-        controller.enqueue(new Uint8Array(slice));
-        remaining -= slice.length;
-        currentOffset += slice.length;
+        try {
+          const alignedOffset = Math.floor(currentOffset / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES;
+          const skip = currentOffset - alignedOffset;
 
-        if (remaining <= 0 || chunkRes.bytes.length < CHUNK_SIZE_BYTES) {
+          if (remaining > CHUNK_SIZE_BYTES - skip) {
+            warmAheadChunks({
+              client,
+              channel: params.channel,
+              msgId: params.msgId,
+              cached,
+              nextOffset: alignedOffset + CHUNK_SIZE_BYTES,
+              rangeEnd: end,
+              fileSize,
+            });
+          }
+
+          const chunkRes = await getAlignedDocChunk({
+            client,
+            channel: params.channel,
+            msgId: params.msgId,
+            cached,
+            alignedOffset,
+          });
+          client = chunkRes.client;
+          cached = chunkRes.cached;
+
+          if (closed || params.signal.aborted) return;
+
+          const available = chunkRes.bytes.subarray(skip);
+          if (available.length === 0) {
+            closed = true;
+            controller.close();
+            return;
+          }
+
+          const slice = available.length > remaining ? available.subarray(0, remaining) : available;
+          controller.enqueue(new Uint8Array(slice));
+          remaining -= slice.length;
+          currentOffset += slice.length;
+
+          if (remaining <= 0 || chunkRes.bytes.length < CHUNK_SIZE_BYTES) {
+            closed = true;
+            controller.close();
+          }
+        } catch (err) {
           closed = true;
-          controller.close();
-        }
-      } catch (err) {
-        closed = true;
-        if (!params.signal.aborted) {
-          try {
-            controller.error(err);
-          } catch {
-            // ignore
+          if (!params.signal.aborted) {
+            try {
+              controller.error(err);
+            } catch {
+              // ignore
+            }
           }
         }
-      }
+      },
+      cancel() {
+        closed = true;
+      },
     },
-    cancel() {
-      closed = true;
-    },
-  });
+    { highWaterMark: 4 }
+  );
 
   return {
     status: isRange ? 206 : 200,
     headers,
     body: stream,
   };
+}
+
+export async function warmMtprotoVideo(params: {
+  channel: string;
+  msgId: number;
+}): Promise<void> {
+  if (!getMtprotoStatus().connected) return;
+  if (!globalMtproto.__teleflixMtprotoWarmedVideos) {
+    globalMtproto.__teleflixMtprotoWarmedVideos = new Map();
+  }
+  const warmKey = `${params.channel}:${params.msgId}`;
+  const lastWarmed = globalMtproto.__teleflixMtprotoWarmedVideos.get(warmKey);
+  if (lastWarmed && Date.now() - lastWarmed < 5 * 60 * 1000) {
+    return;
+  }
+  globalMtproto.__teleflixMtprotoWarmedVideos.set(warmKey, Date.now());
+
+  try {
+    const client = await getConnectedMtprotoClient();
+    const cached = await getCachedOrFetchMessage(client, params.channel, params.msgId);
+    const fileSize = cached.fileSize;
+    if (!Number.isFinite(fileSize) || fileSize <= 0) return;
+
+    // Warm byte 0..256KB (header/EBML/ftyp)
+    await getAlignedDocChunk({
+      client,
+      channel: params.channel,
+      msgId: params.msgId,
+      cached,
+      alignedOffset: 0,
+    });
+
+    // Warm tail chunk (contains MKV Cues / MP4 moov atom when at EOF) so playback starts without tail stall
+    const tailOffset =
+      Math.floor(Math.max(0, fileSize - CHUNK_SIZE_BYTES) / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES;
+    if (tailOffset > 0) {
+      await getAlignedDocChunk({
+        client,
+        channel: params.channel,
+        msgId: params.msgId,
+        cached,
+        alignedOffset: tailOffset,
+      });
+    }
+  } catch {
+    globalMtproto.__teleflixMtprotoWarmedVideos.delete(warmKey);
+  }
+}
+
+export async function warmMtprotoVideosInBackground(videos: VideoItem[]): Promise<void> {
+  if (!getMtprotoStatus().connected) return;
+  const targets = videos
+    .filter((v) => v.sourceType === 'telegram-mtproto' && v.videoUrl.includes('channel='))
+    .slice(0, 2);
+
+  for (const v of targets) {
+    try {
+      const urlObj = new URL(v.videoUrl, 'http://localhost');
+      const channel = urlObj.searchParams.get('channel') || '';
+      const msgId = Number.parseInt(urlObj.searchParams.get('msgId') || '0', 10);
+      if (channel && Number.isFinite(msgId) && msgId > 0) {
+        await warmMtprotoVideo({ channel, msgId });
+      }
+    } catch {
+      // ignore invalid entries
+    }
+  }
 }

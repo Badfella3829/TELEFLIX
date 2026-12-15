@@ -295,20 +295,38 @@ export function normalizeChannelInput(
 
 export function isValidSafeMediaUrl(url: string): boolean {
   if (!url || typeof url !== 'string') return false;
-  if (url.startsWith('/posters/') || url.startsWith('/videos/') || url.startsWith('/api/telegram/media')) {
-    return true;
+  const trimmed = url.trim();
+  if (
+    trimmed.startsWith('/posters/') ||
+    trimmed.startsWith('/videos/') ||
+    trimmed.startsWith('/api/telegram/media') ||
+    trimmed.startsWith('/api/telegram/mtproto/stream') ||
+    trimmed.startsWith('/api/telegram/public-media')
+  ) {
+    return !trimmed.includes('..');
   }
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.toLowerCase();
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     if (
+      !host ||
       host === 'localhost' ||
       host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::' ||
       host === '::1' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.startsWith('127.') ||
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
       host.startsWith('169.254.') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(host)
     ) {
       return false;
@@ -322,8 +340,25 @@ export function isValidSafeMediaUrl(url: string): boolean {
 export function isTelegramCdnUrl(url?: string): boolean {
   if (!url) return false;
   try {
-    const host = new URL(url).hostname.toLowerCase();
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port && parsed.port !== '443') return false;
+    const host = parsed.hostname.toLowerCase();
     return /(^|\.)(telesco\.pe|cdn-telegram\.org|telegram\.org|t\.me)$/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidTelegramPostLink(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 't.me' || host === 'telegram.me';
   } catch {
     return false;
   }

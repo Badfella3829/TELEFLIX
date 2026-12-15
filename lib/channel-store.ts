@@ -1,7 +1,11 @@
 import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { getMtprotoStatus, syncChannelViaMtproto } from './mtproto-client';
+import {
+  getMtprotoStatus,
+  syncChannelViaMtproto,
+  warmMtprotoVideosInBackground,
+} from './mtproto-client';
 import {
   ChannelConfig,
   VideoItem,
@@ -372,6 +376,7 @@ export async function syncChannelFromTelegram(params: {
         videos: mtSynced.videos,
       };
       await writeCatalogStore(nextState);
+      void warmMtprotoVideosInBackground(nextState.videos);
       return {
         ok: true,
         ...nextState,

@@ -9,6 +9,7 @@ interface SwimlaneRowProps {
   swimlane: Swimlane;
   progressMap: Record<string, WatchProgressEntry>;
   myListIds: string[];
+  showRanks?: boolean;
   onPlay: (video: VideoItem) => void;
   onShowDetails: (video: VideoItem) => void;
   onToggleMyList: (videoId: string) => void;
@@ -18,6 +19,7 @@ export default function SwimlaneRow({
   swimlane,
   progressMap,
   myListIds,
+  showRanks = false,
   onPlay,
   onShowDetails,
   onToggleMyList,
@@ -27,7 +29,7 @@ export default function SwimlaneRow({
   const handleScroll = (direction: 'left' | 'right') => {
     const el = scrollRef.current;
     if (!el) return;
-    const distance = Math.max(320, el.clientWidth * 0.78);
+    const distance = Math.max(320, el.clientWidth * 0.8);
     el.scrollBy({
       left: direction === 'left' ? -distance : distance,
       behavior: 'smooth',
@@ -36,7 +38,7 @@ export default function SwimlaneRow({
 
   return (
     <section aria-labelledby={`heading-${swimlane.id}`} className="py-5">
-      <div className="flex items-end justify-between gap-4 mb-3.5 px-4 sm:px-8 max-w-[1440px] mx-auto">
+      <div className="flex items-end justify-between gap-4 mb-3 px-4 sm:px-8 max-w-[1440px] mx-auto">
         <div>
           <h2
             id={`heading-${swimlane.id}`}
@@ -48,46 +50,53 @@ export default function SwimlaneRow({
             <p className="text-xs text-zinc-400 mt-0.5">{swimlane.subtitle}</p>
           )}
         </div>
-
-        <div className="hidden sm:flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => handleScroll('left')}
-            aria-label={`Scroll ${swimlane.title} left`}
-            className="p-1.5 rounded-md border border-white/10 bg-[#121216] text-zinc-300 hover:text-white hover:border-white/25 transition-colors cursor-pointer"
-          >
-            <ChevronLeft className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => handleScroll('right')}
-            aria-label={`Scroll ${swimlane.title} right`}
-            className="p-1.5 rounded-md border border-white/10 bg-[#121216] text-zinc-300 hover:text-white hover:border-white/25 transition-colors cursor-pointer"
-          >
-            <ChevronRight className="w-4 h-4" />
-          </button>
-        </div>
       </div>
 
-      <div
-        ref={scrollRef}
-        className="swimlane-scroll flex gap-4 overflow-x-auto px-4 sm:px-8 pb-3 max-w-[1440px] mx-auto snap-x snap-mandatory"
-      >
-        {swimlane.videos.map((video) => (
-          <div
-            key={video.id}
-            className="w-[260px] sm:w-[300px] lg:w-[320px] shrink-0 snap-start"
-          >
-            <VideoCard
-              video={video}
-              progress={progressMap[video.id]}
-              inMyList={myListIds.includes(video.id)}
-              onPlay={onPlay}
-              onShowDetails={onShowDetails}
-              onToggleMyList={onToggleMyList}
-            />
-          </div>
-        ))}
+      {/* Edge-hover Netflix carousel container */}
+      <div className="relative group/row max-w-[1440px] mx-auto">
+        <button
+          type="button"
+          onClick={() => handleScroll('left')}
+          aria-label={`Scroll ${swimlane.title} left`}
+          className="hidden md:flex items-center justify-center absolute left-0 top-0 bottom-3 z-30 w-12 bg-gradient-to-r from-[#08080A]/95 via-[#08080A]/70 to-transparent text-white opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 transition-opacity duration-200 cursor-pointer"
+        >
+          <ChevronLeft className="w-7 h-7" />
+        </button>
+
+        <div
+          ref={scrollRef}
+          className="swimlane-scroll flex gap-4 overflow-x-auto px-4 sm:px-8 pb-3 snap-x snap-mandatory"
+        >
+          {swimlane.videos.map((video, idx) => (
+            <div
+              key={video.id}
+              className={`${
+                showRanks
+                  ? 'w-[285px] sm:w-[330px] lg:w-[355px]'
+                  : 'w-[255px] sm:w-[290px] lg:w-[310px]'
+              } shrink-0 snap-start`}
+            >
+              <VideoCard
+                video={video}
+                progress={progressMap[video.id]}
+                inMyList={myListIds.includes(video.id)}
+                rank={showRanks && idx < 10 ? idx + 1 : undefined}
+                onPlay={onPlay}
+                onShowDetails={onShowDetails}
+                onToggleMyList={onToggleMyList}
+              />
+            </div>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => handleScroll('right')}
+          aria-label={`Scroll ${swimlane.title} right`}
+          className="hidden md:flex items-center justify-center absolute right-0 top-0 bottom-3 z-30 w-12 bg-gradient-to-l from-[#08080A]/95 via-[#08080A]/70 to-transparent text-white opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 transition-opacity duration-200 cursor-pointer"
+        >
+          <ChevronRight className="w-7 h-7" />
+        </button>
       </div>
     </section>
   );

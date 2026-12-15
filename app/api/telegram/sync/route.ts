@@ -1,9 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { syncChannelFromTelegram } from '@/lib/channel-store';
 import { getMtprotoStatus } from '@/lib/mtproto-client';
+import { checkRateLimit, getClientIp, verifySameOriginRequest } from '@/lib/security';
 
 export async function POST(req: NextRequest) {
   try {
+    if (!verifySameOriginRequest(req)) {
+      return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 });
+    }
+
+    const clientIp = getClientIp(req);
+    const rl = checkRateLimit(`sync:${clientIp}`, 25, 5 * 60 * 1000);
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: `Too many sync requests. Try again in ${rl.retryAfterSec}s.` },
+        { status: 429 }
+      );
+    }
+
     const body = (await req.json()) as {
       channelInput?: string;
       botToken?: string;

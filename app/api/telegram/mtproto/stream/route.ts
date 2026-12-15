@@ -1,14 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getMtprotoStatus, streamMtprotoMessageMedia } from '@/lib/mtproto-client';
+import {
+  getMtprotoStatus,
+  streamMtprotoMessageMedia,
+  warmMtprotoVideo,
+} from '@/lib/mtproto-client';
+import { redactSensitiveTokens } from '@/lib/security';
+import { normalizeChannelInput } from '@/lib/telegram-parser';
 
 export async function GET(req: NextRequest) {
   try {
-    const channel = req.nextUrl.searchParams.get('channel')?.trim() || '';
+    const rawChannel = req.nextUrl.searchParams.get('channel')?.trim() || '';
     const msgIdRaw = req.nextUrl.searchParams.get('msgId')?.trim() || '';
     const kind = req.nextUrl.searchParams.get('kind') === 'thumb' ? 'thumb' : 'video';
+    const isWarmOnly = req.nextUrl.searchParams.get('warm') === '1';
 
     const msgId = Number.parseInt(msgIdRaw, 10);
-    if (!channel || !Number.isFinite(msgId) || msgId <= 0) {
+    const channelCheck = normalizeChannelInput(rawChannel);
+    if (
+      !rawChannel ||
+      rawChannel.length > 64 ||
+      !channelCheck.valid ||
+      !Number.isFinite(msgId) ||
+      msgId <= 0 ||
+      msgId > 2_000_000_000
+    ) {
       return NextResponse.json(
         { error: 'Invalid MTProto stream parameters.' },
         { status: 400 }
@@ -16,6 +31,9 @@ export async function GET(req: NextRequest) {
     }
 
     if (!getMtprotoStatus().connected) {
+      if (isWarmOnly) {
+        return NextResponse.json({ ok: false, warming: false }, { status: 200 });
+      }
       return NextResponse.json(
         {
           error:
@@ -25,8 +43,13 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    if (isWarmOnly) {
+      void warmMtprotoVideo({ channel: channelCheck.handle, msgId });
+      return NextResponse.json({ ok: true, warming: true }, { status: 202 });
+    }
+
     const result = await streamMtprotoMessageMedia({
-      channel,
+      channel: channelCheck.handle,
       msgId,
       kind,
       rangeHeader: req.headers.get('range'),
@@ -45,7 +68,8 @@ export async function GET(req: NextRequest) {
       headers: result.headers,
     });
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const msg = redactSensitiveTokens(rawMsg);
     const isTimeout = msg.toUpperCase().includes('TIMEOUT');
     console.warn('MTProto stream warning:', msg);
     return NextResponse.json(

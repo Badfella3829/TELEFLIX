@@ -5,7 +5,8 @@ import {
   readCatalogStore,
   writeCatalogStore,
 } from '@/lib/channel-store';
-import { getMtprotoStatus } from '@/lib/mtproto-client';
+import { getMtprotoStatus, warmMtprotoVideosInBackground } from '@/lib/mtproto-client';
+import { verifySameOriginRequest } from '@/lib/security';
 import {
   formatDuration,
   isValidSafeMediaUrl,
@@ -26,10 +27,15 @@ export async function GET(req: NextRequest) {
     }
 
     const store = await readCatalogStore();
+    const mtproto = getMtprotoStatus();
+    if (mtproto.connected) {
+      void warmMtprotoVideosInBackground(store.videos);
+    }
+
     return NextResponse.json({
       ...store,
       hasBotToken: hasActiveBotToken(),
-      mtproto: getMtprotoStatus(),
+      mtproto,
     });
   } catch (error) {
     console.error('Failed to read catalog:', error);
@@ -42,6 +48,10 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    if (!verifySameOriginRequest(req)) {
+      return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 });
+    }
+
     const body = (await req.json()) as {
       caption?: string;
       fileName?: string;
@@ -50,8 +60,8 @@ export async function POST(req: NextRequest) {
       durationSeconds?: number;
     };
 
-    const rawCaption = (body.caption || '').trim();
-    const fileName = (body.fileName || '').trim();
+    const rawCaption = (body.caption || '').slice(0, 4000).trim();
+    const fileName = (body.fileName || '').slice(0, 255).trim();
     if (!rawCaption && !fileName) {
       return NextResponse.json(
         { error: 'Provide a Telegram post caption or video filename.' },
@@ -72,8 +82,10 @@ export async function POST(req: NextRequest) {
     const store = await readCatalogStore();
     const parsed = parseTelegramCaption(rawCaption, fileName, 'Channel Uploads');
     const durationSeconds =
-      typeof body.durationSeconds === 'number' && body.durationSeconds > 0
-        ? Math.floor(body.durationSeconds)
+      typeof body.durationSeconds === 'number' &&
+      Number.isFinite(body.durationSeconds) &&
+      body.durationSeconds > 0
+        ? Math.min(86400, Math.floor(body.durationSeconds))
         : 12;
 
     const newItem = {

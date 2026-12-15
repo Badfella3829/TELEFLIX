@@ -7,6 +7,14 @@ import {
   getMtprotoStatus,
   sendMtprotoPhoneCode,
 } from '@/lib/mtproto-client';
+import {
+  checkRateLimit,
+  getClientIp,
+  redactSensitiveTokens,
+  verifySameOriginRequest,
+} from '@/lib/security';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function GET() {
   return NextResponse.json(getMtprotoStatus());
@@ -14,6 +22,19 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    if (!verifySameOriginRequest(req)) {
+      return NextResponse.json({ error: 'Invalid request origin.' }, { status: 403 });
+    }
+
+    const clientIp = getClientIp(req);
+    const rl = checkRateLimit(`mtproto-auth:${clientIp}`, 20, 5 * 60 * 1000);
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: `Too many authentication attempts. Try again in ${rl.retryAfterSec}s.` },
+        { status: 429 }
+      );
+    }
+
     const body = (await req.json()) as {
       action?: 'sendCode' | 'signIn' | 'connectSession' | 'connectBot' | 'disconnect';
       apiId?: string | number;
@@ -50,7 +71,7 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      if (!phoneNumber) {
+      if (!phoneNumber || phoneNumber.length > 32) {
         return NextResponse.json(
           { error: 'Enter your Telegram phone number with country code (e.g. +91...).' },
           { status: 400 }
@@ -69,9 +90,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === 'signIn') {
-      if (!body.authTokenId) {
+      if (!body.authTokenId || !UUID_REGEX.test(body.authTokenId)) {
         return NextResponse.json(
-          { error: 'Missing login session token. Request a new code.' },
+          { error: 'Missing or invalid login session token. Request a new code.' },
           { status: 400 }
         );
       }
@@ -109,7 +130,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         ok: true,
         mode: res.mode,
-        sessionString: res.sessionString,
         mtproto: getMtprotoStatus(),
         message: 'MTProto connected! Videos up to 2GB+ can now stream directly here.',
       });
@@ -117,7 +137,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ error: 'Invalid MTProto action.' }, { status: 400 });
   } catch (error) {
-    const rawMsg = error instanceof Error ? error.message : String(error);
+    const rawMsg = redactSensitiveTokens(error instanceof Error ? error.message : String(error));
     console.warn('MTProto auth issue:', rawMsg);
 
     let friendly = rawMsg || 'Telegram MTProto authentication failed.';

@@ -12,7 +12,7 @@ interface HeaderBarProps {
 }
 
 const NAV_ITEMS: Array<{ id: NavFilter; label: string }> = [
-  { id: 'all', label: 'All Uploads' },
+  { id: 'all', label: 'Home' },
   { id: 'series', label: 'Series' },
   { id: 'movies', label: 'Movies' },
   { id: 'mylist', label: 'My List' },
@@ -26,13 +26,13 @@ export default function HeaderBar({
 }: HeaderBarProps) {
   return (
     <header
-      className={`fixed top-0 inset-x-0 z-40 transition-colors duration-200 ${
+      className={`fixed top-0 inset-x-0 z-40 transition-colors duration-300 ${
         scrolled
           ? 'bg-[#08080A]/95 backdrop-blur-md border-b border-white/10'
-          : 'bg-gradient-to-b from-[#08080A]/90 via-[#08080A]/55 to-transparent'
+          : 'bg-gradient-to-b from-black/90 via-black/50 to-transparent'
       }`}
     >
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-4 sm:gap-8">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-8">
         {/* Zone 1: Single-line Brand Wordmark */}
         <a
           href="#top"
@@ -49,7 +49,7 @@ export default function HeaderBar({
         {/* Zone 2: Concise single-line nav links */}
         <nav
           aria-label="Primary catalog navigation"
-          className="hidden md:flex items-center gap-6 text-sm font-medium"
+          className="hidden md:flex items-center gap-7 text-sm font-medium"
         >
           {NAV_ITEMS.map((item) => {
             const isActive = activeNav === item.id;
@@ -59,7 +59,7 @@ export default function HeaderBar({
                 type="button"
                 onClick={() => onSelectNav(item.id)}
                 className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-sm ${
-                  isActive ? 'text-white font-semibold' : 'text-zinc-400 hover:text-white'
+                  isActive ? 'text-white font-semibold' : 'text-zinc-300 hover:text-white'
                 }`}
               >
                 {item.label}
