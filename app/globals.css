@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #08080a;
+    color: #f4f4f5;
+  }
+}
+
+/* Custom subtle scrollbars for horizontal Netflix swimlanes */
+.swimlane-scroll::-webkit-scrollbar {
+  height: 6px;
+}
+
+.swimlane-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.swimlane-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+.swimlane-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}

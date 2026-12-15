@@ -1,0 +1,6 @@
+{
+  "name": "TeleFlix — Telegram Channel Cinema Player",
+  "description": "Netflix-style streaming player automatically synced with your Telegram channel uploads, titles, captions, and metadata.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

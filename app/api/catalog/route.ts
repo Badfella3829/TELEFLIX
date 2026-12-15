@@ -1,0 +1,118 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  getSeedCatalog,
+  hasActiveBotToken,
+  readCatalogStore,
+  writeCatalogStore,
+} from '@/lib/channel-store';
+import {
+  formatDuration,
+  isValidSafeMediaUrl,
+  parseTelegramCaption,
+} from '@/lib/telegram-parser';
+
+export async function GET(req: NextRequest) {
+  try {
+    const mode = req.nextUrl.searchParams.get('mode');
+    if (mode === 'demo') {
+      const seed = getSeedCatalog();
+      await writeCatalogStore(seed);
+      return NextResponse.json({
+        ...seed,
+        hasBotToken: hasActiveBotToken(),
+      });
+    }
+
+    const store = await readCatalogStore();
+    return NextResponse.json({
+      ...store,
+      hasBotToken: hasActiveBotToken(),
+    });
+  } catch (error) {
+    console.error('Failed to read catalog:', error);
+    return NextResponse.json(
+      { error: 'Unable to load channel catalog' },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = (await req.json()) as {
+      caption?: string;
+      fileName?: string;
+      videoUrl?: string;
+      thumbnailUrl?: string;
+      durationSeconds?: number;
+    };
+
+    const rawCaption = (body.caption || '').trim();
+    const fileName = (body.fileName || '').trim();
+    if (!rawCaption && !fileName) {
+      return NextResponse.json(
+        { error: 'Provide a Telegram post caption or video filename.' },
+        { status: 400 }
+      );
+    }
+
+    const candidateVideoUrl = (body.videoUrl || '/videos/neon-monsoon.mp4').trim();
+    const candidateThumbUrl = (body.thumbnailUrl || '/posters/neon-monsoon.jpg').trim();
+
+    if (!isValidSafeMediaUrl(candidateVideoUrl) || !isValidSafeMediaUrl(candidateThumbUrl)) {
+      return NextResponse.json(
+        { error: 'Invalid or unsafe media URL.' },
+        { status: 400 }
+      );
+    }
+
+    const store = await readCatalogStore();
+    const parsed = parseTelegramCaption(rawCaption, fileName, 'Channel Uploads');
+    const durationSeconds =
+      typeof body.durationSeconds === 'number' && body.durationSeconds > 0
+        ? Math.floor(body.durationSeconds)
+        : 12;
+
+    const newItem = {
+      id: `manual-${Date.now()}`,
+      telegramMessageId: Math.floor(1000 + Math.random() * 9000),
+      title: parsed.title,
+      synopsis: parsed.synopsis,
+      rawCaption: rawCaption || fileName,
+      category: parsed.category,
+      tags: parsed.tags,
+      season: parsed.season,
+      episode: parsed.episode,
+      year: parsed.year || new Date().getFullYear(),
+      quality: parsed.quality || '1080P',
+      durationSeconds,
+      durationLabel: formatDuration(durationSeconds),
+      thumbnailUrl: candidateThumbUrl,
+      videoUrl: candidateVideoUrl,
+      sourceType: store.channel.syncMode === 'bot' ? ('telegram-bot' as const) : ('demo' as const),
+      publishedAt: new Date().toISOString(),
+      channelName: store.channel.channelTitle,
+    };
+
+    const updated = {
+      channel: {
+        ...store.channel,
+        lastSyncedAt: new Date().toISOString(),
+      },
+      videos: [newItem, ...store.videos],
+    };
+
+    await writeCatalogStore(updated);
+    return NextResponse.json({
+      ...updated,
+      imported: newItem,
+      hasBotToken: hasActiveBotToken(),
+    });
+  } catch (error) {
+    console.error('Failed to add catalog post:', error);
+    return NextResponse.json(
+      { error: 'Unable to parse and save post.' },
+      { status: 400 }
+    );
+  }
+}

@@ -1,0 +1,78 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  getActiveBotToken,
+  getActiveWebhookSecret,
+  getTelegramBotApiBase,
+  setRuntimeBotToken,
+  setRuntimeWebhookSecret,
+} from '@/lib/channel-store';
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = (await req.json()) as {
+      botToken?: string;
+      webhookSecret?: string;
+      webhookUrl?: string;
+    };
+
+    if (body.botToken?.trim()) {
+      setRuntimeBotToken(body.botToken.trim());
+    }
+    if (body.webhookSecret?.trim()) {
+      setRuntimeWebhookSecret(body.webhookSecret.trim());
+    }
+
+    const token = getActiveBotToken();
+    if (!token) {
+      return NextResponse.json(
+        { error: 'Enter a Telegram Bot Token or configure TELEGRAM_BOT_TOKEN first.' },
+        { status: 400 }
+      );
+    }
+
+    const baseAppUrl =
+      body.webhookUrl?.trim() ||
+      (process.env.APP_URL ? `${process.env.APP_URL.replace(/\/+$/, '')}/api/telegram/webhook` : '');
+
+    if (!baseAppUrl || !baseAppUrl.startsWith('https://')) {
+      return NextResponse.json(
+        { error: 'Telegram webhooks require a public HTTPS URL (e.g. https://your-app/api/telegram/webhook).' },
+        { status: 400 }
+      );
+    }
+
+    const apiBase = getTelegramBotApiBase();
+    const secret = getActiveWebhookSecret();
+
+    const tgRes = await fetch(`${apiBase}/bot${token}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: baseAppUrl,
+        allowed_updates: ['channel_post', 'edited_channel_post'],
+        ...(secret ? { secret_token: secret } : {}),
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const data = (await tgRes.json()) as { ok: boolean; description?: string };
+    if (!data.ok) {
+      return NextResponse.json(
+        { error: data.description || 'Telegram setWebhook failed.' },
+        { status: 400 }
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      webhookUrl: baseAppUrl,
+      message: 'Webhook registered! Any new video posted to your channel will auto-appear here.',
+    });
+  } catch (error) {
+    console.error('Setup webhook error:', error);
+    return NextResponse.json(
+      { error: 'Failed to register Telegram webhook.' },
+      { status: 500 }
+    );
+  }
+}
