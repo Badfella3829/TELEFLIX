@@ -267,9 +267,27 @@ export function normalizeChannelInput(
     return { valid: false, error: 'Please enter a Telegram channel @username, t.me link, or channel ID.' };
   }
 
-  // Numeric supergroup/channel ID e.g. -1001234567890
+  // Private channel post/chat link e.g. https://t.me/c/5995382685 or https://t.me/c/5995382685/12
+  const privateLinkMatch = trimmed.match(
+    /^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/c\/(\d{5,18})(?:\/\d+)*\/?(?:[?#].*)?$/i
+  );
+  if (privateLinkMatch) {
+    return {
+      valid: true,
+      handle: `-100${privateLinkMatch[1]}`,
+      isNumericId: true,
+    };
+  }
+
+  // Numeric supergroup/channel ID: -1001234567890, 1001234567890 (missing '-'), or bare 1234567890
   if (/^-100\d{5,18}$/.test(trimmed)) {
     return { valid: true, handle: trimmed, isNumericId: true };
+  }
+  if (/^100\d{5,18}$/.test(trimmed)) {
+    return { valid: true, handle: `-${trimmed}`, isNumericId: true };
+  }
+  if (/^\d{6,16}$/.test(trimmed)) {
+    return { valid: true, handle: `-100${trimmed}`, isNumericId: true };
   }
 
   let username = trimmed;

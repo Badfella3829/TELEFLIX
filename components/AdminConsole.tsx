@@ -396,10 +396,15 @@ export default function AdminConsole() {
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
+        settings: prev?.settings || settings,
         mtproto:
           data.mtproto ||
           prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
       }));
+      if (data.channel?.channelHandle) {
+        setPublicChannelInput(data.channel.channelHandle);
+        setMtprotoChannelInput((prev) => prev || data.channel.channelHandle);
+      }
       void fetchLogs();
     } catch {
       setErrorMsg('Network error while connecting to Telegram.');
@@ -493,10 +498,14 @@ export default function AdminConsole() {
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
+        settings: prev?.settings || settings,
         mtproto:
           data.mtproto ||
           prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
       }));
+      if (data.channel?.channelHandle) {
+        setBotChannelInput(data.channel.channelHandle);
+      }
       void fetchLogs();
     } catch {
       setErrorMsg('Network error during Bot API sync.');
@@ -537,10 +546,14 @@ export default function AdminConsole() {
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
+        settings: prev?.settings || settings,
         mtproto:
           data.mtproto ||
           prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
       }));
+      if (data.channel?.channelHandle) {
+        setMtprotoChannelInput(data.channel.channelHandle);
+      }
       void fetchLogs();
     } catch {
       setErrorMsg('Network error syncing channel via MTProto.');
@@ -1292,7 +1305,7 @@ export default function AdminConsole() {
               </div>
 
               <div className="bg-[#121216] border border-white/10 rounded-xl overflow-hidden">
-                <div className="px-6 py-4 border-b border-white/10">
+                <div className="px-4 sm:px-6 py-4 border-b border-white/10">
                   <h2 className="font-display text-base font-semibold text-white">
                     Connect &amp; Sync Telegram Channel
                   </h2>
@@ -1301,8 +1314,8 @@ export default function AdminConsole() {
                   </p>
                 </div>
 
-                <div className="px-6 pt-4">
-                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#08080A] border border-white/10 rounded-lg">
+                <div className="px-4 sm:px-6 pt-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 p-1 bg-[#08080A] border border-white/10 rounded-lg">
                     {(
                       [
                         { id: 'public', label: 'Public Channel' },
@@ -1318,7 +1331,7 @@ export default function AdminConsole() {
                           setErrorMsg(null);
                           setSuccessMsg(null);
                         }}
-                        className={`px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                        className={`px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                           channelSyncTab === tab.id
                             ? 'bg-[#E50914] text-white'
                             : 'text-zinc-400 hover:text-white'
@@ -1330,7 +1343,7 @@ export default function AdminConsole() {
                   </div>
                 </div>
 
-                <div className="p-6">
+                <div className="p-4 sm:p-6">
                   {channelSyncTab === 'public' && (
                     <form onSubmit={handlePublicSync} className="space-y-4">
                       <div>
@@ -1364,7 +1377,7 @@ export default function AdminConsole() {
                         <button
                           type="submit"
                           disabled={isLoading}
-                          className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#E50914] hover:bg-[#F6121D] disabled:opacity-60 text-white text-sm font-semibold rounded-md cursor-pointer"
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#E50914] hover:bg-[#F6121D] disabled:opacity-60 text-white text-sm font-semibold rounded-md cursor-pointer whitespace-nowrap"
                         >
                           {isLoading ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -1415,7 +1428,7 @@ export default function AdminConsole() {
                         <button
                           type="submit"
                           disabled={isLoading || !mtprotoStatus.connected}
-                          className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#E50914] hover:bg-[#F6121D] disabled:opacity-50 text-white text-sm font-semibold rounded-md cursor-pointer"
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#E50914] hover:bg-[#F6121D] disabled:opacity-50 text-white text-sm font-semibold rounded-md cursor-pointer whitespace-nowrap"
                         >
                           {isLoading ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -1436,7 +1449,7 @@ export default function AdminConsole() {
                             htmlFor="bot-channel-input"
                             className="block text-xs font-medium text-zinc-300 mb-1.5"
                           >
-                            Channel @username or -100... ID
+                            Channel @username or numeric ID
                           </label>
                           <input
                             id="bot-channel-input"
@@ -1470,15 +1483,15 @@ export default function AdminConsole() {
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between pt-1">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                         <span className="text-xs text-zinc-400 flex items-center gap-1.5">
-                          <Bot className="w-3.5 h-3.5 text-zinc-400" />
-                          Ensure your Bot is added as Channel Administrator.
+                          <Bot className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                          <span>Ensure your Bot is added as Channel Administrator.</span>
                         </span>
                         <button
                           type="submit"
                           disabled={isLoading}
-                          className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#E50914] hover:bg-[#F6121D] disabled:opacity-60 text-white text-sm font-semibold rounded-md cursor-pointer"
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#E50914] hover:bg-[#F6121D] disabled:opacity-60 text-white text-sm font-semibold rounded-md cursor-pointer whitespace-nowrap"
                         >
                           {isLoading ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -1536,7 +1549,7 @@ export default function AdminConsole() {
 
               {!mtprotoStatus.connected && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#08080A] border border-white/10 rounded-lg">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 p-1 bg-[#08080A] border border-white/10 rounded-lg">
                     {(
                       [
                         { id: 'phone', label: 'Phone + OTP' },
@@ -1552,7 +1565,7 @@ export default function AdminConsole() {
                           setErrorMsg(null);
                           setSuccessMsg(null);
                         }}
-                        className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
+                        className={`px-2.5 py-2 sm:py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
                           mtprotoAuthMethod === m.id
                             ? 'bg-white/15 text-white'
                             : 'text-zinc-400 hover:text-white'

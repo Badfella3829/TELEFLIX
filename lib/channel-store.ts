@@ -697,10 +697,15 @@ export async function syncChannelFromTelegram(params: {
       );
 
       let syncNote = `Connected to "${channelTitle}" via Bot API.`;
-      if (mergedVideos.length === 0 && normalized.publicUrl) {
+      const fallbackPublicUrl =
+        normalized.publicUrl ||
+        (chat.username ? `https://t.me/s/${encodeURIComponent(chat.username)}` : undefined);
+      const fallbackHandle = chat.username ? `@${chat.username}` : normalized.handle;
+
+      if (mergedVideos.length === 0 && fallbackPublicUrl) {
         try {
           const pubRes = await fetchTelegramWithRetry(
-            normalized.publicUrl,
+            fallbackPublicUrl,
             {
               headers: {
                 'User-Agent': 'Mozilla/5.0 (compatible; TeleFlixSync/1.0)',
@@ -711,8 +716,10 @@ export async function syncChannelFromTelegram(params: {
           );
           if (pubRes.ok) {
             const html = await pubRes.text();
-            const parsedPublic = parsePublicChannelHtml(html, normalized.handle);
-            mergedVideos.push(...parsedPublic.videos);
+            if (html.includes('tgme_channel_info') || html.includes('tgme_page_title')) {
+              const parsedPublic = parsePublicChannelHtml(html, fallbackHandle);
+              mergedVideos.push(...parsedPublic.videos);
+            }
           }
         } catch {
           // Ignore public fallback error
@@ -721,9 +728,7 @@ export async function syncChannelFromTelegram(params: {
 
       if (mergedVideos.length === 0 && getMtprotoStatus().connected) {
         try {
-          const mtFallback = await syncChannelViaMtproto(
-            chat.username ? `@${chat.username}` : normalized.handle
-          );
+          const mtFallback = await syncChannelViaMtproto(fallbackHandle);
           if (mtFallback.videos.length > 0) {
             mergedVideos.push(...mtFallback.videos);
           }
@@ -733,7 +738,13 @@ export async function syncChannelFromTelegram(params: {
       }
 
       if (mergedVideos.length === 0) {
-        syncNote = `Connected to "${channelTitle}". Bot API only captures posts sent after connecting — register the live Webhook, switch to 2GB+ MTProto Sync for past videos, or add titles in Movies & Series Management.`;
+        const webhookConflict =
+          !updatesData.ok &&
+          typeof updatesData.description === 'string' &&
+          updatesData.description.toLowerCase().includes('webhook');
+        syncNote = webhookConflict
+          ? `Connected to "${channelTitle}" via Bot API (live webhook is active). Forward or post new videos in your channel for auto-import, or use 2GB+ MTProto Sync for past videos.`
+          : `Connected to "${channelTitle}". Bot API only captures posts sent after connecting — register the live Webhook, switch to 2GB+ MTProto Sync for past videos, or add titles in Movies & Series Management.`;
       } else {
         syncNote = `Synced ${mergedVideos.length} video${mergedVideos.length === 1 ? '' : 's'} from "${channelTitle}".`;
       }

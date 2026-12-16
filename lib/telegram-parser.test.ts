@@ -30,6 +30,24 @@ test('normalizeChannelInput handles usernames, URLs, and numeric IDs', () => {
     isNumericId: true,
   });
 
+  assert.deepEqual(normalizeChannelInput('1005995382685'), {
+    valid: true,
+    handle: '-1005995382685',
+    isNumericId: true,
+  });
+
+  assert.deepEqual(normalizeChannelInput('5995382685'), {
+    valid: true,
+    handle: '-1005995382685',
+    isNumericId: true,
+  });
+
+  assert.deepEqual(normalizeChannelInput('https://t.me/c/5995382685/42'), {
+    valid: true,
+    handle: '-1005995382685',
+    isNumericId: true,
+  });
+
   assert.equal(normalizeChannelInput('').valid, false);
   assert.equal(normalizeChannelInput('ab').valid, false);
 });
