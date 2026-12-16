@@ -88,7 +88,7 @@ export default function HeaderBar({
             type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search titles, genres..."
+            placeholder="Search titles..."
             aria-label="Search catalog"
             className="w-full pl-9 pr-8 py-1.5 sm:py-2 bg-black/55 backdrop-blur-sm border border-white/15 rounded-md text-xs sm:text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-[#E50914] focus:bg-[#121216]"
           />

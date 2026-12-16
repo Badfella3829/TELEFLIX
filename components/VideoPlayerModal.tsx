@@ -172,8 +172,13 @@ function VideoPlayerInner({
   const toggleFullscreen = useCallback(() => {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
+    } else if (containerRef.current?.requestFullscreen) {
+      containerRef.current.requestFullscreen().catch(() => {});
     } else {
-      containerRef.current?.requestFullscreen().catch(() => {});
+      const webkitVideo = videoRef.current as
+        | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+        | null;
+      webkitVideo?.webkitEnterFullscreen?.();
     }
   }, []);
 
@@ -279,6 +284,14 @@ function VideoPlayerInner({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
+
   const totalDuration = duration || video.durationSeconds || 0;
 
   const seekToClientX = useCallback(
@@ -352,6 +365,7 @@ function VideoPlayerInner({
       aria-modal="true"
       aria-label={`Watching ${video.title}`}
       onMouseMove={wakeHud}
+      onTouchStart={wakeHud}
       onClick={() => {
         setShowSpeedMenu(false);
         wakeHud();
@@ -361,7 +375,7 @@ function VideoPlayerInner({
       }`}
     >
       {/* Video Surface */}
-      <div className="relative flex-1 flex items-center justify-center overflow-hidden bg-black">
+      <div className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden bg-black">
         {streamUrl && !mediaError ? (
           <>
             <video
@@ -583,19 +597,20 @@ function VideoPlayerInner({
 
         {/* Top Theater Overlay Bar */}
         <div
-          className={`absolute top-0 inset-x-0 px-4 sm:px-8 py-5 bg-gradient-to-b from-black/90 via-black/50 to-transparent transition-opacity duration-200 flex items-center justify-between gap-4 ${
+          className={`absolute top-0 inset-x-0 px-3 sm:px-8 py-4 sm:py-5 bg-gradient-to-b from-black/90 via-black/50 to-transparent transition-opacity duration-200 flex items-center justify-between gap-3 sm:gap-4 ${
             showHud || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
-          <div className="flex items-center gap-4 min-w-0">
+          <div className="flex items-center gap-2.5 sm:gap-4 min-w-0">
             <button
               type="button"
               onClick={handleClose}
               aria-label="Back to catalog"
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-black/60 hover:bg-white/20 border border-white/15 text-white text-xs sm:text-sm font-medium transition-colors shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-md bg-black/60 hover:bg-white/20 border border-white/15 text-white text-xs sm:text-sm font-medium transition-colors shrink-0 cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
-              <span>Back to Browse</span>
+              <span className="hidden sm:inline">Back to Browse</span>
+              <span className="sm:hidden">Back</span>
             </button>
 
             <div className="min-w-0">
@@ -731,13 +746,13 @@ function VideoPlayerInner({
 
       {/* Bottom Netflix Player Control Deck */}
       <div
-        className={`relative z-20 px-4 sm:px-8 pt-8 pb-5 bg-gradient-to-t from-black via-black/90 to-transparent transition-opacity duration-200 ${
+        className={`relative z-20 px-3 sm:px-8 pt-6 sm:pt-8 pb-4 sm:pb-5 bg-gradient-to-t from-black via-black/90 to-transparent transition-opacity duration-200 ${
           showHud || !isPlaying || isScrubbing ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Interactive Pointer-Drag Scrub Bar */}
-        <div className="relative mb-3.5">
+        <div className="relative mb-3 sm:mb-3.5">
           {hoverTime && (
             <div
               className="absolute -top-9 -translate-x-1/2 px-2.5 py-1 rounded bg-[#141418] border border-white/20 text-xs font-mono text-white tabular-nums pointer-events-none shadow-lg"
@@ -767,7 +782,7 @@ function VideoPlayerInner({
             onMouseLeave={() => {
               if (!isScrubbing) setHoverTime(null);
             }}
-            className="group relative h-2 hover:h-3 bg-white/20 rounded-full cursor-pointer transition-all touch-none"
+            className="group relative h-2.5 sm:h-2 hover:h-3 bg-white/20 rounded-full cursor-pointer transition-all touch-none"
           >
             <div
               className="absolute inset-y-0 left-0 bg-white/40 rounded-full"
@@ -785,18 +800,18 @@ function VideoPlayerInner({
         </div>
 
         {/* Control buttons row */}
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-1.5 sm:gap-3">
+        <div className="flex items-center justify-between gap-1 sm:gap-4">
+          <div className="flex items-center gap-0.5 sm:gap-2.5 min-w-0">
             <button
               type="button"
               onClick={togglePlay}
               aria-label={isPlaying ? 'Pause' : 'Play'}
-              className="p-2.5 rounded-md text-white hover:bg-white/12 transition-colors cursor-pointer"
+              className="p-1.5 sm:p-2.5 rounded-md text-white hover:bg-white/12 transition-colors cursor-pointer shrink-0"
             >
               {isPlaying ? (
-                <Pause className="w-6 h-6 fill-current" />
+                <Pause className="w-5 h-5 sm:w-6 sm:h-6 fill-current" />
               ) : (
-                <Play className="w-6 h-6 fill-current" />
+                <Play className="w-5 h-5 sm:w-6 sm:h-6 fill-current" />
               )}
             </button>
 
@@ -804,22 +819,22 @@ function VideoPlayerInner({
               type="button"
               onClick={() => skipSeconds(-10)}
               aria-label="Rewind 10 seconds"
-              className="relative p-2.5 rounded-md text-zinc-200 hover:text-white hover:bg-white/12 transition-colors cursor-pointer"
+              className="relative p-1.5 sm:p-2.5 rounded-md text-zinc-200 hover:text-white hover:bg-white/12 transition-colors cursor-pointer shrink-0"
             >
-              <RotateCcw className="w-5 h-5" />
+              <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
             </button>
 
             <button
               type="button"
               onClick={() => skipSeconds(10)}
               aria-label="Forward 10 seconds"
-              className="relative p-2.5 rounded-md text-zinc-200 hover:text-white hover:bg-white/12 transition-colors cursor-pointer"
+              className="relative p-1.5 sm:p-2.5 rounded-md text-zinc-200 hover:text-white hover:bg-white/12 transition-colors cursor-pointer shrink-0"
             >
-              <RotateCw className="w-5 h-5" />
+              <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
             </button>
 
-            {/* Volume */}
-            <div className="hidden sm:flex items-center gap-2 group/vol">
+            {/* Volume (Mute button available on all devices, slider on sm+) */}
+            <div className="flex items-center gap-2 group/vol shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -830,12 +845,12 @@ function VideoPlayerInner({
                   setIsMuted(next);
                 }}
                 aria-label={isMuted ? 'Unmute' : 'Mute'}
-                className="p-2.5 rounded-md text-zinc-200 hover:text-white hover:bg-white/12 transition-colors cursor-pointer"
+                className="p-1.5 sm:p-2.5 rounded-md text-zinc-200 hover:text-white hover:bg-white/12 transition-colors cursor-pointer"
               >
                 {isMuted || volume === 0 ? (
-                  <VolumeX className="w-5 h-5" />
+                  <VolumeX className="w-4 h-4 sm:w-5 sm:h-5" />
                 ) : (
-                  <Volume2 className="w-5 h-5" />
+                  <Volume2 className="w-4 h-4 sm:w-5 sm:h-5" />
                 )}
               </button>
               <input
@@ -846,7 +861,7 @@ function VideoPlayerInner({
                 value={isMuted ? 0 : volume}
                 onChange={handleVolumeChange}
                 aria-label="Volume"
-                className="w-20 accent-[#E50914] cursor-pointer"
+                className="hidden sm:block w-20 accent-[#E50914] cursor-pointer"
               />
             </div>
 
@@ -854,7 +869,7 @@ function VideoPlayerInner({
               type="button"
               onClick={() => setShowRemaining((prev) => !prev)}
               aria-label="Toggle elapsed or remaining time"
-              className="font-mono text-xs sm:text-sm text-zinc-200 hover:text-white tabular-nums ml-1 px-1.5 py-1 rounded hover:bg-white/10 transition-colors cursor-pointer"
+              className="font-mono text-[11px] sm:text-sm text-zinc-200 hover:text-white tabular-nums ml-0.5 sm:ml-1 px-1.5 py-1 rounded hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
             >
               {showRemaining && totalDuration > 0
                 ? `-${formatDuration(Math.max(0, totalDuration - currentTime))}`
@@ -862,7 +877,7 @@ function VideoPlayerInner({
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-0.5 sm:gap-2 shrink-0">
             {/* Next Video with hover preview card */}
             {nextVideo && (
               <div

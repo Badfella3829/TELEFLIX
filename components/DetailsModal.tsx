@@ -24,6 +24,8 @@ export default function DetailsModal({
 }: DetailsModalProps) {
   useEffect(() => {
     if (!video) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     if (video.videoUrl.startsWith('/api/telegram/mtproto/stream')) {
       const sep = video.videoUrl.includes('?') ? '&' : '?';
       fetch(`${video.videoUrl}${sep}warm=1`).catch(() => {});
@@ -32,7 +34,10 @@ export default function DetailsModal({
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [video, onClose]);
 
   if (!video) return null;
@@ -55,7 +60,7 @@ export default function DetailsModal({
       role="dialog"
       aria-modal="true"
       aria-label={`Details for ${video.title}`}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-black/85 backdrop-blur-sm overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/85 backdrop-blur-sm overflow-y-auto"
       onClick={onClose}
     >
       <div
@@ -79,25 +84,25 @@ export default function DetailsModal({
             type="button"
             onClick={onClose}
             aria-label="Close details"
-            className="absolute top-4 right-4 w-9 h-9 rounded-full bg-black/80 hover:bg-black text-white flex items-center justify-center border border-white/15 transition-colors cursor-pointer"
+            className="absolute top-3 right-3 sm:top-4 sm:right-4 w-9 h-9 rounded-full bg-black/80 hover:bg-black text-white flex items-center justify-center border border-white/15 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
 
-          <div className="absolute bottom-6 left-6 right-6 sm:left-8 sm:right-8">
-            <p className="text-xs font-medium text-zinc-300 mb-1.5">
+          <div className="absolute bottom-3 left-4 right-4 sm:bottom-6 sm:left-8 sm:right-8">
+            <p className="text-[11px] sm:text-xs font-medium text-zinc-300 mb-1 sm:mb-1.5">
               {video.category}
               {episodeLabel ? ` · ${episodeLabel}` : ''}
             </p>
-            <h2 className="font-display text-2xl sm:text-4xl font-bold text-white tracking-tight text-balance mb-5">
+            <h2 className="font-display text-xl sm:text-4xl font-bold text-white tracking-tight text-balance mb-3 sm:mb-5 line-clamp-2">
               {video.title}
             </h2>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
               <button
                 type="button"
                 onClick={() => onPlay(video)}
-                className="inline-flex items-center gap-2 px-6 py-2.5 bg-white hover:bg-white/90 text-black text-sm font-semibold rounded-md transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 px-5 py-2 sm:px-6 sm:py-2.5 bg-white hover:bg-white/90 text-black text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer"
               >
                 <Play className="w-4 h-4 fill-current" aria-hidden="true" />
                 <span>Play</span>
