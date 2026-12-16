@@ -25,7 +25,8 @@ import {
 import type { ActivityCategory, ActivityLogEntry } from '@/lib/activity-log';
 import type { PublicOperatorSummary } from '@/lib/admin-auth';
 import { computeAdminMetrics } from '@/lib/admin-helpers';
-import type { AdminPanelSettings } from '@/lib/channel-store';
+import type { AutoSyncRuntimeStatus } from '@/lib/auto-sync';
+import type { AdminPanelSettings, AutoSyncInterval } from '@/lib/channel-store';
 import { ChannelConfig, VideoItem, formatFileSize } from '@/lib/telegram-parser';
 import AdminAuthGate, { AuthStatusPayload } from './admin/AdminAuthGate';
 import CatalogManagerSection from './admin/CatalogManagerSection';
@@ -72,6 +73,7 @@ interface AdminCatalogPayload {
   hasWebhookSecret?: boolean;
   mtproto: MtprotoClientStatus;
   settings?: AdminPanelSettings;
+  autoSync?: AutoSyncRuntimeStatus;
   envFlags?: EnvFlagsStatus;
 }
 
@@ -446,6 +448,7 @@ export default function AdminConsole() {
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
         settings: prev?.settings || settings,
+        autoSync: data.autoSync || prev?.autoSync,
         mtproto:
           data.mtproto ||
           prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
@@ -495,6 +498,7 @@ export default function AdminConsole() {
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
+        autoSync: data.autoSync || prev?.autoSync,
         mtproto:
           data.mtproto ||
           prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
@@ -548,6 +552,7 @@ export default function AdminConsole() {
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
         settings: prev?.settings || settings,
+        autoSync: data.autoSync || prev?.autoSync,
         mtproto:
           data.mtproto ||
           prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
@@ -596,6 +601,7 @@ export default function AdminConsole() {
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
         settings: prev?.settings || settings,
+        autoSync: data.autoSync || prev?.autoSync,
         mtproto:
           data.mtproto ||
           prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
@@ -870,7 +876,9 @@ export default function AdminConsole() {
     }
   };
 
-  const handleUpdateSettings = async (patch: Partial<AdminPanelSettings>) => {
+  const handleUpdateSettings = async (
+    patch: Partial<AdminPanelSettings> & { runNow?: boolean }
+  ) => {
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -886,12 +894,58 @@ export default function AdminConsole() {
         return;
       }
       setSettings(data.settings);
-      setSuccessMsg('Workspace settings updated.');
+      if (data.autoSync) {
+        setCatalog((prev) => (prev ? { ...prev, autoSync: data.autoSync } : prev));
+      }
+      if (patch.runNow && adminToken) {
+        const refreshed = await fetch('/api/catalog?admin=1', {
+          headers: { Authorization: `Bearer ${adminToken}` },
+          cache: 'no-store',
+        });
+        if (refreshed.ok) {
+          const freshData = (await refreshed.json()) as AdminCatalogPayload;
+          if (freshData.channel && Array.isArray(freshData.videos)) {
+            setCatalog(freshData);
+          }
+        }
+      }
+      setSuccessMsg(
+        patch.autoSyncInterval && patch.autoSyncInterval !== 'manual'
+          ? `Auto Sync enabled (every ${patch.autoSyncInterval}).`
+          : patch.autoSyncInterval === 'manual'
+          ? 'Auto Sync turned off (manual mode).'
+          : 'Workspace settings updated.'
+      );
       void fetchLogs();
     } catch {
       setErrorMsg('Network error updating settings.');
     }
   };
+
+  useEffect(() => {
+    if (!adminToken || settings.autoSyncInterval === 'manual') return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void (async () => {
+        try {
+          const res = await fetch('/api/catalog?admin=1', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+            cache: 'no-store',
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as AdminCatalogPayload;
+          if (data.channel && Array.isArray(data.videos)) {
+            setCatalog(data);
+            if (data.settings) setSettings(data.settings);
+          }
+          void fetchLogs();
+        } catch {
+          // Ignore transient poll errors
+        }
+      })();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [adminToken, settings.autoSyncInterval, fetchLogs]);
 
   const handleClearLogs = async () => {
     setErrorMsg(null);
@@ -1114,6 +1168,27 @@ export default function AdminConsole() {
             </div>
           )}
 
+          {channel.syncMode === 'public' &&
+            !mtprotoStatus.connected &&
+            videos.some((v) => Boolean(v.playableNotice)) && (
+              <div
+                role="status"
+                className="rounded-lg border border-amber-500/40 bg-amber-500/12 px-4 py-3 text-xs sm:text-sm text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <span>
+                  {videos.filter((v) => Boolean(v.playableNotice)).length} of {videos.length} titles exceed Telegram’s 20 MB public web preview limit and cannot play directly in-browser until{' '}
+                  <strong>2GB+ MTProto Sync</strong> is connected.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => switchSection('api-session')}
+                  className="px-3.5 py-1.5 rounded-md bg-amber-500/25 hover:bg-amber-500/35 text-white text-xs font-semibold transition-colors shrink-0 cursor-pointer"
+                >
+                  Connect 2GB+ MTProto
+                </button>
+              </div>
+            )}
+
           {errorMsg && (
             <div
               role="alert"
@@ -1209,7 +1284,10 @@ export default function AdminConsole() {
                     {settings.publicCatalogEnabled ? 'Live' : 'Paused'}
                   </p>
                   <p className="text-[11px] text-zinc-500 mt-1">
-                    Schedule: {settings.autoSyncInterval}
+                    Auto Sync:{' '}
+                    {settings.autoSyncInterval === 'manual'
+                      ? 'Manual'
+                      : `Every ${settings.autoSyncInterval}`}
                   </p>
                 </div>
               </div>
@@ -1340,6 +1418,34 @@ export default function AdminConsole() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <label htmlFor="channel-autosync-select" className="sr-only">
+                    Auto Sync Interval
+                  </label>
+                  <select
+                    id="channel-autosync-select"
+                    value={settings.autoSyncInterval}
+                    onChange={(e) => {
+                      const nextInterval = e.target.value as AutoSyncInterval;
+                      void handleUpdateSettings({
+                        autoSyncInterval: nextInterval,
+                        ...(nextInterval !== 'manual' && channel.syncMode !== 'demo'
+                          ? { runNow: true }
+                          : {}),
+                      });
+                    }}
+                    className={`px-3 py-2 rounded-md border text-xs font-medium focus:outline-none focus:border-[#E50914] cursor-pointer ${
+                      settings.autoSyncInterval !== 'manual'
+                        ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
+                        : 'bg-[#08080A] border-white/12 text-zinc-300'
+                    }`}
+                  >
+                    <option value="manual">Auto Sync: Off</option>
+                    <option value="1m">Auto Sync: 1m</option>
+                    <option value="5m">Auto Sync: 5m</option>
+                    <option value="15m">Auto Sync: 15m</option>
+                    <option value="1h">Auto Sync: 1h</option>
+                    <option value="6h">Auto Sync: 6h</option>
+                  </select>
                   <button
                     type="button"
                     onClick={handleRefreshActiveFeed}
@@ -1978,6 +2084,7 @@ export default function AdminConsole() {
             <SyncManagementSection
               channel={channel}
               settings={settings}
+              autoSync={catalog.autoSync}
               syncLogs={syncOnlyLogs}
               isLoading={isLoading}
               onRefreshFeed={handleRefreshActiveFeed}

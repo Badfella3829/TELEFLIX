@@ -1,4 +1,5 @@
 import React from 'react';
+import { triggerAutoSyncIfDue } from '@/lib/auto-sync';
 import { getAdminPanelSettings, readCatalogStore } from '@/lib/channel-store';
 import { getMtprotoStatus, warmMtprotoVideosInBackground } from '@/lib/mtproto-client';
 import { sanitizeVideosForPublic } from '@/lib/telegram-parser';
@@ -12,6 +13,10 @@ export default async function HomePage() {
     getAdminPanelSettings(),
   ]);
   const mtprotoStatus = getMtprotoStatus();
+
+  if (settings.autoSyncInterval !== 'manual') {
+    triggerAutoSyncIfDue();
+  }
 
   if (mtprotoStatus.connected && settings.autoWarmStreams) {
     void warmMtprotoVideosInBackground(store.videos);

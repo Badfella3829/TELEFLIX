@@ -3,6 +3,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { recordActivityLog } from '@/lib/activity-log';
 import { requireAdminRequest } from '@/lib/admin-auth';
 import {
+  ensureAutoSyncScheduler,
+  getAutoSyncStatusSnapshot,
+  runAutoSyncCheck,
+} from '@/lib/auto-sync';
+import {
+  AutoSyncInterval,
   getAdminPanelSettings,
   updateAdminPanelSettings,
 } from '@/lib/channel-store';
@@ -16,8 +22,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
 
-  const settings = await getAdminPanelSettings();
-  return NextResponse.json({ settings });
+  ensureAutoSyncScheduler();
+  const [settings, autoSync] = await Promise.all([
+    getAdminPanelSettings(),
+    getAutoSyncStatusSnapshot(),
+  ]);
+  return NextResponse.json({ settings, autoSync });
 }
 
 export async function PATCH(req: NextRequest) {
@@ -31,12 +41,19 @@ export async function PATCH(req: NextRequest) {
     }
 
     const body = (await req.json()) as {
-      autoSyncInterval?: 'manual' | '15m' | '1h' | '6h';
+      autoSyncInterval?: AutoSyncInterval;
       publicCatalogEnabled?: boolean;
       autoWarmStreams?: boolean;
+      runNow?: boolean;
     };
 
     const settings = await updateAdminPanelSettings(body);
+    ensureAutoSyncScheduler();
+    if (body.runNow) {
+      await runAutoSyncCheck({ force: true, revalidate: true });
+    } else if (settings.autoSyncInterval !== 'manual') {
+      void runAutoSyncCheck({ force: false, revalidate: true });
+    }
     try {
       revalidatePath('/');
     } catch {
@@ -46,12 +63,13 @@ export async function PATCH(req: NextRequest) {
       category: 'sync',
       status: 'ok',
       action: 'Settings Updated',
-      detail: `Schedule: ${settings.autoSyncInterval} · Public storefront: ${
+      detail: `Auto Sync: ${settings.autoSyncInterval} · Public storefront: ${
         settings.publicCatalogEnabled ? 'Visible' : 'Paused'
       } · Auto-warm: ${settings.autoWarmStreams ? 'On' : 'Off'}.`,
     });
 
-    return NextResponse.json({ ok: true, settings });
+    const autoSync = await getAutoSyncStatusSnapshot();
+    return NextResponse.json({ ok: true, settings, autoSync });
   } catch {
     return NextResponse.json(
       { error: 'Unable to update admin settings.' },

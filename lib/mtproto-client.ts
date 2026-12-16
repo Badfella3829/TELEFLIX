@@ -13,11 +13,22 @@ import {
 } from './telegram-parser';
 
 interface PendingPhoneAuth {
-  client: TelegramClient;
+  client?: TelegramClient;
   apiId: number;
   apiHash: string;
   phoneNumber: string;
   phoneCodeHash: string;
+  sessionString?: string;
+  failedAttempts: number;
+  createdAt: number;
+}
+
+interface PendingPhoneAuthStored {
+  apiId: number;
+  apiHash: string;
+  phoneNumber: string;
+  phoneCodeHash: string;
+  sessionString: string;
   failedAttempts: number;
   createdAt: number;
 }
@@ -36,7 +47,13 @@ interface CachedChunkEntry {
   fetchedAt: number;
 }
 
+interface CachedThumbEntry {
+  bytes: Buffer;
+  fetchedAt: number;
+}
+
 const MTPROTO_STORE_FILENAME = 'teleflix-mtproto.json';
+const MTPROTO_PENDING_STORE_FILENAME = 'teleflix-mtproto-pending.json';
 
 interface StoredMtprotoCredentials {
   apiId?: number;
@@ -48,7 +65,6 @@ interface StoredMtprotoCredentials {
 }
 
 const globalMtproto = globalThis as typeof globalThis & {
-  __teleflixMtprotoLoaded?: boolean;
   __teleflixMtprotoApiId?: number;
   __teleflixMtprotoApiHash?: string;
   __teleflixMtprotoSession?: string;
@@ -57,9 +73,13 @@ const globalMtproto = globalThis as typeof globalThis & {
   __teleflixMtprotoEnvBypass?: boolean;
   __teleflixMtprotoClient?: TelegramClient | null;
   __teleflixMtprotoClientKey?: string;
+  __teleflixMtprotoLastActiveAt?: number;
   __teleflixMtprotoConnecting?: Promise<TelegramClient> | null;
+  __teleflixMtprotoHealthChecking?: Promise<boolean> | null;
   __teleflixMtprotoPendingAuth?: Map<string, PendingPhoneAuth>;
   __teleflixMtprotoMsgCache?: Map<string, CachedMtprotoMessage>;
+  __teleflixMtprotoThumbCache?: Map<string, CachedThumbEntry>;
+  __teleflixMtprotoThumbInflight?: Map<string, Promise<Buffer>>;
   __teleflixMtprotoChunkCache?: Map<string, CachedChunkEntry>;
   __teleflixMtprotoChunkInflight?: Map<
     string,
@@ -70,28 +90,26 @@ const globalMtproto = globalThis as typeof globalThis & {
 };
 
 function ensureMtprotoLoaded(): void {
-  if (globalMtproto.__teleflixMtprotoLoaded) return;
-  globalMtproto.__teleflixMtprotoLoaded = true;
   const stored = readStorageJsonSync<StoredMtprotoCredentials>(MTPROTO_STORE_FILENAME);
   if (stored) {
-    if (!globalMtproto.__teleflixMtprotoApiId && typeof stored.apiId === 'number' && stored.apiId > 0) {
-      globalMtproto.__teleflixMtprotoApiId = stored.apiId;
-    }
-    if (!globalMtproto.__teleflixMtprotoApiHash && typeof stored.apiHash === 'string' && stored.apiHash.trim()) {
-      globalMtproto.__teleflixMtprotoApiHash = stored.apiHash.trim();
-    }
-    if (!globalMtproto.__teleflixMtprotoSession && typeof stored.sessionString === 'string' && stored.sessionString.trim()) {
-      globalMtproto.__teleflixMtprotoSession = stored.sessionString.trim();
-    }
-    if (!globalMtproto.__teleflixMtprotoBotToken && typeof stored.botToken === 'string' && stored.botToken.trim()) {
-      globalMtproto.__teleflixMtprotoBotToken = stored.botToken.trim();
-    }
-    if (!globalMtproto.__teleflixMtprotoMode && (stored.mode === 'user' || stored.mode === 'bot')) {
-      globalMtproto.__teleflixMtprotoMode = stored.mode;
-    }
-    if (globalMtproto.__teleflixMtprotoEnvBypass === undefined && typeof stored.envBypass === 'boolean') {
-      globalMtproto.__teleflixMtprotoEnvBypass = stored.envBypass;
-    }
+    globalMtproto.__teleflixMtprotoApiId =
+      typeof stored.apiId === 'number' && stored.apiId > 0 ? stored.apiId : undefined;
+    globalMtproto.__teleflixMtprotoApiHash =
+      typeof stored.apiHash === 'string' && stored.apiHash.trim()
+        ? stored.apiHash.trim()
+        : undefined;
+    globalMtproto.__teleflixMtprotoSession =
+      typeof stored.sessionString === 'string' && stored.sessionString.trim()
+        ? stored.sessionString.trim()
+        : undefined;
+    globalMtproto.__teleflixMtprotoBotToken =
+      typeof stored.botToken === 'string' && stored.botToken.trim()
+        ? stored.botToken.trim()
+        : undefined;
+    globalMtproto.__teleflixMtprotoMode =
+      stored.mode === 'user' || stored.mode === 'bot' ? stored.mode : undefined;
+    globalMtproto.__teleflixMtprotoEnvBypass =
+      typeof stored.envBypass === 'boolean' ? stored.envBypass : undefined;
   }
 }
 
@@ -107,16 +125,80 @@ function persistMtprotoCredentials(): void {
 }
 
 const MSG_CACHE_TTL_MS = 20 * 60 * 1000;
+const THUMB_CACHE_TTL_MS = 20 * 60 * 1000;
+const MAX_THUMB_CACHE_ENTRIES = 120;
 const CHUNK_CACHE_TTL_MS = 8 * 60 * 1000;
 const MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB sliding chunk cache
 const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB aligned chunk for fast Time-To-First-Byte & instant seeks
+const MAX_MTPROTO_RANGE_SLICE_BYTES = 8 * 1024 * 1024; // 8 MB bounded HTTP 206 slices prevent long-lived stream drops
 const PREFETCH_AHEAD_CHUNKS = 3; // Pipeline 768 KB ahead after initial byte delivery
+const IDLE_HEALTH_CHECK_MS = 35 * 1000; // Re-verify socket if idle past GramJS 30s media sender release window
 
 function getPendingAuthMap(): Map<string, PendingPhoneAuth> {
   if (!globalMtproto.__teleflixMtprotoPendingAuth) {
     globalMtproto.__teleflixMtprotoPendingAuth = new Map();
   }
   return globalMtproto.__teleflixMtprotoPendingAuth;
+}
+
+function persistPendingAuthMap(): void {
+  const map = getPendingAuthMap();
+  const serializable: Record<string, PendingPhoneAuthStored> = {};
+  const now = Date.now();
+  for (const [id, entry] of map.entries()) {
+    if (now - entry.createdAt > 10 * 60 * 1000) continue;
+    const savedSession =
+      entry.sessionString ||
+      ((entry.client?.session.save() as unknown as string | undefined) ?? '');
+    serializable[id] = {
+      apiId: entry.apiId,
+      apiHash: entry.apiHash,
+      phoneNumber: entry.phoneNumber,
+      phoneCodeHash: entry.phoneCodeHash,
+      sessionString: savedSession,
+      failedAttempts: entry.failedAttempts,
+      createdAt: entry.createdAt,
+    };
+  }
+  writeStorageJsonSync(MTPROTO_PENDING_STORE_FILENAME, serializable);
+}
+
+function getThumbCache(): Map<string, CachedThumbEntry> {
+  if (!globalMtproto.__teleflixMtprotoThumbCache) {
+    globalMtproto.__teleflixMtprotoThumbCache = new Map();
+  }
+  return globalMtproto.__teleflixMtprotoThumbCache;
+}
+
+function getInflightThumbMap(): Map<string, Promise<Buffer>> {
+  if (!globalMtproto.__teleflixMtprotoThumbInflight) {
+    globalMtproto.__teleflixMtprotoThumbInflight = new Map();
+  }
+  return globalMtproto.__teleflixMtprotoThumbInflight;
+}
+
+function getCachedThumb(key: string): Buffer | null {
+  const cache = getThumbCache();
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > THUMB_CACHE_TTL_MS) {
+    cache.delete(key);
+    return null;
+  }
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.bytes;
+}
+
+function putCachedThumb(key: string, bytes: Buffer): void {
+  const cache = getThumbCache();
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, { bytes, fetchedAt: Date.now() });
+  while (cache.size > MAX_THUMB_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (!oldest) break;
+    cache.delete(oldest);
+  }
 }
 
 function getMsgCache(): Map<string, CachedMtprotoMessage> {
@@ -240,12 +322,57 @@ function isMtprotoTimeoutOrConnectionError(err: unknown): boolean {
   return (
     text.includes('TIMEOUT') ||
     text.includes('NOT CONNECTED') ||
+    text.includes('DISCONNECTED') ||
+    text.includes('MAXIMUM RECONNECTION RETRIES') ||
+    text.includes('CONNECTION CLOSED') ||
+    text.includes('CONNECTION_CLOSED') ||
     text.includes('CONNECTION_NOT_INITED') ||
+    text.includes('REQUEST WAS UNSUCCESSFUL') ||
     text.includes('ECONNRESET') ||
+    text.includes('ECONNABORTED') ||
+    text.includes('ECONNREFUSED') ||
+    text.includes('ENETUNREACH') ||
+    text.includes('EHOSTUNREACH') ||
     text.includes('ETIMEDOUT') ||
     text.includes('EPIPE') ||
-    text.includes('SOCKET CLOSED')
+    text.includes('ERR_STREAM_DESTROYED') ||
+    text.includes('SOCKET HANG UP') ||
+    text.includes('SOCKET CLOSED') ||
+    text.includes('BROKEN')
   );
+}
+
+function isMtprotoClientHealthy(client: TelegramClient | null | undefined): client is TelegramClient {
+  if (!client) return false;
+  const internals = client as unknown as {
+    _destroyed?: boolean;
+    connected?: boolean;
+    disconnected?: boolean;
+    _sender?: {
+      userDisconnected?: boolean;
+      _disconnected?: boolean;
+      _userConnected?: boolean;
+      _connection?: {
+        isConnected?: () => boolean;
+      };
+    };
+  };
+
+  if (internals._destroyed || internals.disconnected || !internals.connected) {
+    return false;
+  }
+
+  const sender = internals._sender;
+  if (!sender) {
+    return false;
+  }
+  if (sender.userDisconnected || sender._disconnected || sender._userConnected === false) {
+    return false;
+  }
+  if (sender._connection?.isConnected && sender._connection.isConnected() === false) {
+    return false;
+  }
+  return true;
 }
 
 async function destroyClientSafely(client: TelegramClient | null | undefined): Promise<void> {
@@ -283,37 +410,49 @@ export function clearMtprotoRuntime(): void {
   }
   globalMtproto.__teleflixMtprotoClient = null;
   globalMtproto.__teleflixMtprotoClientKey = undefined;
+  globalMtproto.__teleflixMtprotoLastActiveAt = undefined;
   globalMtproto.__teleflixMtprotoConnecting = null;
+  globalMtproto.__teleflixMtprotoHealthChecking = null;
   globalMtproto.__teleflixMtprotoSession = undefined;
   globalMtproto.__teleflixMtprotoBotToken = undefined;
   globalMtproto.__teleflixMtprotoMode = undefined;
   globalMtproto.__teleflixMtprotoEnvBypass = true;
   persistMtprotoCredentials();
+  getPendingAuthMap().clear();
+  persistPendingAuthMap();
   getMsgCache().clear();
+  getThumbCache().clear();
+  getInflightThumbMap().clear();
   getChunkCache().clear();
   getInflightChunkMap().clear();
   globalMtproto.__teleflixMtprotoChunkCacheBytes = 0;
   globalMtproto.__teleflixMtprotoWarmedVideos?.clear();
 }
 
-function resetMtprotoSocketOnly(): void {
+function resetMtprotoSocketOnly(failedClient?: TelegramClient | null): void {
   const existing = globalMtproto.__teleflixMtprotoClient;
+  // Never tear down a newly-connected client on behalf of a sibling request that failed on an older socket
+  if (failedClient && existing && existing !== failedClient) {
+    return;
+  }
   if (existing) {
     destroyClientSafely(existing).catch(() => {});
   }
   globalMtproto.__teleflixMtprotoClient = null;
   globalMtproto.__teleflixMtprotoClientKey = undefined;
+  globalMtproto.__teleflixMtprotoLastActiveAt = undefined;
 }
 
 function createBaseClient(sessionStr: string, apiId: number, apiHash: string): TelegramClient {
   const baseLogger = new Logger(LogLevel.NONE);
   const client = new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
-    connectionRetries: 3,
-    retryDelay: 800,
-    reconnectRetries: 3,
-    requestRetries: 3,
-    downloadRetries: 4,
-    timeout: 20,
+    connectionRetries: 5,
+    retryDelay: 600,
+    reconnectRetries: 10,
+    requestRetries: 5,
+    downloadRetries: 5,
+    timeout: 25,
+    autoReconnect: true,
     useWSS: false,
     baseLogger,
   });
@@ -329,6 +468,29 @@ function createBaseClient(sessionStr: string, apiId: number, apiHash: string): T
   return client;
 }
 
+async function pingMtprotoClient(client: TelegramClient): Promise<boolean> {
+  if (globalMtproto.__teleflixMtprotoHealthChecking) {
+    return globalMtproto.__teleflixMtprotoHealthChecking;
+  }
+  const check = (async () => {
+    try {
+      await withTimeout(
+        client.invoke(new Api.Ping({ pingId: helpers.returnBigInt(Date.now()) })),
+        3500,
+        'MTProto keepalive ping timed out (TIMEOUT).'
+      );
+      globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      globalMtproto.__teleflixMtprotoHealthChecking = null;
+    }
+  })();
+  globalMtproto.__teleflixMtprotoHealthChecking = check;
+  return check;
+}
+
 export async function getConnectedMtprotoClient(): Promise<TelegramClient> {
   const creds = getMtprotoCredentials();
   if (!creds.apiId || !creds.apiHash || creds.mode === 'none') {
@@ -338,12 +500,20 @@ export async function getConnectedMtprotoClient(): Promise<TelegramClient> {
   }
 
   const key = `${creds.apiId}:${creds.mode}:${creds.sessionString || creds.botToken || ''}`;
+  const existing = globalMtproto.__teleflixMtprotoClient;
   if (
-    globalMtproto.__teleflixMtprotoClient &&
-    globalMtproto.__teleflixMtprotoClientKey === key &&
-    globalMtproto.__teleflixMtprotoClient.connected
+    isMtprotoClientHealthy(existing) &&
+    globalMtproto.__teleflixMtprotoClientKey === key
   ) {
-    return globalMtproto.__teleflixMtprotoClient;
+    const idleMs = Date.now() - (globalMtproto.__teleflixMtprotoLastActiveAt || 0);
+    if (idleMs <= IDLE_HEALTH_CHECK_MS) {
+      return existing;
+    }
+    const alive = await pingMtprotoClient(existing);
+    if (alive && isMtprotoClientHealthy(existing)) {
+      return existing;
+    }
+    resetMtprotoSocketOnly(existing);
   }
 
   if (globalMtproto.__teleflixMtprotoConnecting) {
@@ -355,10 +525,12 @@ export async function getConnectedMtprotoClient(): Promise<TelegramClient> {
       await destroyClientSafely(globalMtproto.__teleflixMtprotoClient);
       globalMtproto.__teleflixMtprotoClient = null;
       globalMtproto.__teleflixMtprotoClientKey = undefined;
+      globalMtproto.__teleflixMtprotoLastActiveAt = undefined;
     }
 
     const client = createBaseClient(creds.sessionString || '', creds.apiId!, creds.apiHash!);
     try {
+      let resolvedKey = key;
       if (creds.sessionString) {
         await withTimeout(client.connect(), 25000, 'Connection to Telegram MTProto timed out (TIMEOUT).');
         const authorized = await withTimeout(
@@ -380,11 +552,14 @@ export async function getConnectedMtprotoClient(): Promise<TelegramClient> {
         if (saved) {
           globalMtproto.__teleflixMtprotoSession = saved;
           globalMtproto.__teleflixMtprotoMode = 'bot';
+          persistMtprotoCredentials();
+          resolvedKey = `${creds.apiId}:bot:${saved}`;
         }
       }
 
       globalMtproto.__teleflixMtprotoClient = client;
-      globalMtproto.__teleflixMtprotoClientKey = key;
+      globalMtproto.__teleflixMtprotoClientKey = resolvedKey;
+      globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
       return client;
     } catch (err) {
       await destroyClientSafely(client);
@@ -431,15 +606,18 @@ export async function sendMtprotoPhoneCode(params: {
       }
     }
 
+    const savedPendingSession = client.session.save() as unknown as string;
     map.set(authTokenId, {
       client,
       apiId: params.apiId,
       apiHash: params.apiHash,
       phoneNumber: cleanPhone,
       phoneCodeHash: result.phoneCodeHash,
+      sessionString: savedPendingSession,
       failedAttempts: 0,
       createdAt: now,
     });
+    persistPendingAuthMap();
 
     return {
       authTokenId,
@@ -460,7 +638,26 @@ export async function completeMtprotoPhoneSignIn(params: {
   | { ok: false; needsPassword: true; error: string }
 > {
   const map = getPendingAuthMap();
-  const pending = map.get(params.authTokenId);
+  let pending = map.get(params.authTokenId);
+  if (!pending) {
+    const storedMap = readStorageJsonSync<Record<string, PendingPhoneAuthStored>>(
+      MTPROTO_PENDING_STORE_FILENAME
+    );
+    const restored = storedMap?.[params.authTokenId];
+    if (restored && Date.now() - restored.createdAt <= 10 * 60 * 1000) {
+      pending = {
+        apiId: restored.apiId,
+        apiHash: restored.apiHash,
+        phoneNumber: restored.phoneNumber,
+        phoneCodeHash: restored.phoneCodeHash,
+        sessionString: restored.sessionString,
+        failedAttempts: restored.failedAttempts,
+        createdAt: restored.createdAt,
+      };
+      map.set(params.authTokenId, pending);
+    }
+  }
+
   if (!pending) {
     throw new Error('Login session expired. Request a new Telegram OTP code.');
   }
@@ -468,10 +665,25 @@ export async function completeMtprotoPhoneSignIn(params: {
   if (Date.now() - pending.createdAt > 10 * 60 * 1000) {
     destroyClientSafely(pending.client).catch(() => {});
     map.delete(params.authTokenId);
+    persistPendingAuthMap();
     throw new Error('Login session expired. Request a new Telegram OTP code.');
   }
 
-  const { client, apiId, apiHash, phoneNumber, phoneCodeHash } = pending;
+  let client = pending.client;
+  if (!isMtprotoClientHealthy(client)) {
+    if (client) {
+      await destroyClientSafely(client);
+    }
+    client = createBaseClient(pending.sessionString || '', pending.apiId, pending.apiHash);
+    await withTimeout(
+      client.connect(),
+      25000,
+      'Reconnecting to Telegram MTProto timed out (TIMEOUT).'
+    );
+    pending.client = client;
+  }
+
+  const { apiId, apiHash, phoneNumber, phoneCodeHash } = pending;
 
   const isAuthorized = await client.isUserAuthorized().catch(() => false);
   if (!isAuthorized) {
@@ -491,6 +703,8 @@ export async function completeMtprotoPhoneSignIn(params: {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('SESSION_PASSWORD_NEEDED')) {
+        pending.sessionString = (client.session.save() as unknown as string) || pending.sessionString;
+        persistPendingAuthMap();
         if (!params.password) {
           return {
             ok: false,
@@ -513,8 +727,10 @@ export async function completeMtprotoPhoneSignIn(params: {
           if (pending.failedAttempts >= 5) {
             destroyClientSafely(client).catch(() => {});
             map.delete(params.authTokenId);
+            persistPendingAuthMap();
             throw new Error('Too many invalid password attempts. Please request a new OTP code.');
           }
+          persistPendingAuthMap();
           throw pwErr;
         }
       } else {
@@ -522,8 +738,10 @@ export async function completeMtprotoPhoneSignIn(params: {
         if (pending.failedAttempts >= 5) {
           destroyClientSafely(client).catch(() => {});
           map.delete(params.authTokenId);
+          persistPendingAuthMap();
           throw new Error('Too many invalid code attempts. Please request a new OTP code.');
         }
+        persistPendingAuthMap();
         throw err;
       }
     }
@@ -542,8 +760,10 @@ export async function completeMtprotoPhoneSignIn(params: {
   globalMtproto.__teleflixMtprotoMode = 'user';
   globalMtproto.__teleflixMtprotoClient = client;
   globalMtproto.__teleflixMtprotoClientKey = `${apiId}:user:${sessionString}`;
+  globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
   persistMtprotoCredentials();
   map.delete(params.authTokenId);
+  persistPendingAuthMap();
 
   return { ok: true, sessionString };
 }
@@ -617,6 +837,7 @@ export async function connectMtprotoWithCredentials(params: {
   globalMtproto.__teleflixMtprotoMode = mode;
   globalMtproto.__teleflixMtprotoClient = client;
   globalMtproto.__teleflixMtprotoClientKey = `${apiId}:${mode}:${savedSession}`;
+  globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
   persistMtprotoCredentials();
 
   return { mode, sessionString: savedSession };
@@ -844,7 +1065,7 @@ async function resolveChannelEntityWithRetry(
       return { client, entity };
     } catch (err) {
       if (attempt === 0 && isMtprotoTimeoutOrConnectionError(err)) {
-        resetMtprotoSocketOnly();
+        resetMtprotoSocketOnly(client);
         continue;
       }
 
@@ -931,11 +1152,25 @@ export async function syncChannelViaMtproto(channelInput: string): Promise<{
       botToken: creds.botToken,
     });
     if (candidateIds.length > 0) {
-      messages = await withTimeout(
-        client.getMessages(entity, { ids: candidateIds }),
-        25000,
-        'Fetching Telegram channel messages timed out (TIMEOUT).'
-      );
+      try {
+        messages = await withTimeout(
+          client.getMessages(entity, { ids: candidateIds }),
+          25000,
+          'Fetching Telegram channel messages timed out (TIMEOUT).'
+        );
+      } catch (err) {
+        if (isMtprotoTimeoutOrConnectionError(err)) {
+          resetMtprotoSocketOnly(client);
+          const freshClient = await getConnectedMtprotoClient();
+          messages = await withTimeout(
+            freshClient.getMessages(entity, { ids: candidateIds }),
+            25000,
+            'Fetching Telegram channel messages timed out (TIMEOUT).'
+          );
+        } else {
+          throw err;
+        }
+      }
     }
   } else {
     try {
@@ -946,7 +1181,7 @@ export async function syncChannelViaMtproto(channelInput: string): Promise<{
       );
     } catch (err) {
       if (isMtprotoTimeoutOrConnectionError(err)) {
-        resetMtprotoSocketOnly();
+        resetMtprotoSocketOnly(client);
         const freshClient = await getConnectedMtprotoClient();
         messages = await withTimeout(
           freshClient.getMessages(entity, { limit: 100 }),
@@ -958,6 +1193,7 @@ export async function syncChannelViaMtproto(channelInput: string): Promise<{
       }
     }
   }
+  globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
 
   const channelParam = entity instanceof Api.Channel && entity.username
     ? entity.username
@@ -1103,8 +1339,12 @@ async function fetchAlignedDocChunkDirect(params: {
   let activeCached = params.cached;
   let activeDcId = activeCached.doc.dcId;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
+      if (!isMtprotoClientHealthy(activeClient)) {
+        resetMtprotoSocketOnly(activeClient);
+        activeClient = await getConnectedMtprotoClient();
+      }
       const doc = activeCached.doc;
       const sender = await withTimeout(
         activeClient.getSender(activeDcId),
@@ -1135,9 +1375,10 @@ async function fetchAlignedDocChunkDirect(params: {
       }
       const rawBytes = (result as Api.upload.File).bytes;
       const bytes = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes);
+      globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
       return { bytes, client: activeClient, cached: activeCached };
     } catch (err: unknown) {
-      const anyErr = err as { errorMessage?: string; message?: string; newDc?: number };
+      const anyErr = err as { errorMessage?: string; message?: string; newDc?: number; seconds?: number };
       const msg = `${anyErr.errorMessage || ''} ${anyErr.message || ''} ${String(err)}`;
 
       const migrateMatch = msg.match(/FILE_MIGRATE_(\d+)/i);
@@ -1150,10 +1391,26 @@ async function fetchAlignedDocChunkDirect(params: {
         continue;
       }
 
+      const floodMatch = msg.match(/FLOOD_WAIT_(\d+)/i);
+      const floodSeconds =
+        typeof anyErr.seconds === 'number'
+          ? anyErr.seconds
+          : floodMatch
+          ? Number.parseInt(floodMatch[1], 10)
+          : 0;
+      if (attempt < 3 && floodSeconds > 0 && floodSeconds <= 8) {
+        await new Promise((r) => setTimeout(r, floodSeconds * 1000 + 150));
+        continue;
+      }
+
       if (
         msg.includes('FILE_REFERENCE_EXPIRED') ||
         msg.includes('FILEREF_UPGRADE_NEEDED')
       ) {
+        if (!isMtprotoClientHealthy(activeClient)) {
+          resetMtprotoSocketOnly(activeClient);
+          activeClient = await getConnectedMtprotoClient();
+        }
         activeCached = await getCachedOrFetchMessage(
           activeClient,
           params.channel,
@@ -1164,8 +1421,9 @@ async function fetchAlignedDocChunkDirect(params: {
         continue;
       }
 
-      if (attempt < 2 && isMtprotoTimeoutOrConnectionError(err)) {
-        resetMtprotoSocketOnly();
+      if (attempt < 3 && isMtprotoTimeoutOrConnectionError(err)) {
+        resetMtprotoSocketOnly(activeClient);
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
         activeClient = await getConnectedMtprotoClient();
         continue;
       }
@@ -1257,53 +1515,100 @@ export async function streamMtprotoMessageMedia(params: {
   headers: Headers;
   body: ReadableStream<Uint8Array> | Buffer;
 }> {
+  if (params.kind === 'thumb') {
+    const thumbKey = `${params.channel}:${params.msgId}`;
+    const cachedThumb = getCachedThumb(thumbKey);
+    if (cachedThumb) {
+      return {
+        status: 200,
+        headers: new Headers({
+          'Content-Type': 'image/jpeg',
+          'Content-Length': String(cachedThumb.length),
+          'Cache-Control': 'private, max-age=3600',
+        }),
+        body: cachedThumb,
+      };
+    }
+
+    const inflightThumbs = getInflightThumbMap();
+    let thumbPromise = inflightThumbs.get(thumbKey);
+    if (!thumbPromise) {
+      thumbPromise = (async () => {
+        let client = await getConnectedMtprotoClient();
+        let cached: CachedMtprotoMessage;
+        try {
+          cached = await getCachedOrFetchMessage(client, params.channel, params.msgId);
+        } catch (err) {
+          if (isMtprotoTimeoutOrConnectionError(err)) {
+            resetMtprotoSocketOnly(client);
+            client = await getConnectedMtprotoClient();
+            cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
+          } else {
+            throw err;
+          }
+        }
+
+        const thumbs = cached.doc.thumbs || [];
+        const thumbIndex = Math.max(0, thumbs.length - 1);
+        let buf: string | Buffer | undefined;
+        try {
+          buf = await withTimeout(
+            client.downloadMedia(cached.message, { thumb: thumbIndex }),
+            20000,
+            'Downloading Telegram thumbnail timed out (TIMEOUT).'
+          );
+        } catch (err) {
+          if (isMtprotoTimeoutOrConnectionError(err)) {
+            resetMtprotoSocketOnly(client);
+            client = await getConnectedMtprotoClient();
+            cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
+            buf = await withTimeout(
+              client.downloadMedia(cached.message, { thumb: thumbIndex }),
+              20000,
+              'Downloading Telegram thumbnail timed out (TIMEOUT).'
+            );
+          } else {
+            throw err;
+          }
+        }
+        if (!Buffer.isBuffer(buf) || buf.length === 0) {
+          throw new Error('No thumbnail available for this video.');
+        }
+        globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
+        putCachedThumb(thumbKey, buf);
+        return buf;
+      })().finally(() => {
+        inflightThumbs.delete(thumbKey);
+      });
+      inflightThumbs.set(thumbKey, thumbPromise);
+    }
+
+    const thumbBuf = await thumbPromise;
+    return {
+      status: 200,
+      headers: new Headers({
+        'Content-Type': 'image/jpeg',
+        'Content-Length': String(thumbBuf.length),
+        'Cache-Control': 'private, max-age=3600',
+      }),
+      body: thumbBuf,
+    };
+  }
+
   let client = await getConnectedMtprotoClient();
   let cached: CachedMtprotoMessage;
   try {
     cached = await getCachedOrFetchMessage(client, params.channel, params.msgId);
   } catch (err) {
     if (isMtprotoTimeoutOrConnectionError(err)) {
-      resetMtprotoSocketOnly();
+      resetMtprotoSocketOnly(client);
       client = await getConnectedMtprotoClient();
       cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
     } else {
       throw err;
     }
   }
-
-  if (params.kind === 'thumb') {
-    const thumbs = cached.doc.thumbs || [];
-    const thumbIndex = Math.max(0, thumbs.length - 1);
-    let buf: string | Buffer | undefined;
-    try {
-      buf = await withTimeout(
-        client.downloadMedia(cached.message, { thumb: thumbIndex }),
-        20000,
-        'Downloading Telegram thumbnail timed out (TIMEOUT).'
-      );
-    } catch (err) {
-      if (isMtprotoTimeoutOrConnectionError(err)) {
-        resetMtprotoSocketOnly();
-        client = await getConnectedMtprotoClient();
-        buf = await withTimeout(
-          client.downloadMedia(cached.message, { thumb: thumbIndex }),
-          20000,
-          'Downloading Telegram thumbnail timed out (TIMEOUT).'
-        );
-      } else {
-        throw err;
-      }
-    }
-    if (!Buffer.isBuffer(buf) || buf.length === 0) {
-      throw new Error('No thumbnail available for this video.');
-    }
-    const headers = new Headers({
-      'Content-Type': 'image/jpeg',
-      'Content-Length': String(buf.length),
-      'Cache-Control': 'private, max-age=3600',
-    });
-    return { status: 200, headers, body: buf };
-  }
+  globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
 
   const fileSize = cached.fileSize;
   if (!Number.isFinite(fileSize) || fileSize <= 0) {
@@ -1333,6 +1638,11 @@ export async function streamMtprotoMessageMedia(params: {
         if (end >= start) isRange = true;
       }
     }
+  }
+
+  // Bound open-ended / oversized HTTP 206 slices to 8 MB so each HTTP request finishes cleanly without timing out
+  if (isRange && end - start + 1 > MAX_MTPROTO_RANGE_SLICE_BYTES) {
+    end = Math.min(fileSize - 1, start + MAX_MTPROTO_RANGE_SLICE_BYTES - 1);
   }
 
   const contentLength = end - start + 1;

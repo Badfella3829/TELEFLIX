@@ -124,7 +124,7 @@ async function resolveFreshPostMedia(post: string): Promise<CachedPostMedia> {
     if (feedRes.ok) {
       const feedHtml = await feedRes.text();
       const postMarker = `data-post="${channel}/${msgId}"`;
-      const idx = feedHtml.indexOf(postMarker);
+      const idx = feedHtml.toLowerCase().indexOf(postMarker.toLowerCase());
       if (idx !== -1) {
         const slice = feedHtml.slice(Math.max(0, idx - 200), idx + 6000);
         const extracted = extractMediaFromEmbedHtml(slice);
@@ -141,6 +141,43 @@ async function resolveFreshPostMedia(post: string): Promise<CachedPostMedia> {
   }
 
   return { fetchedAt: Date.now() };
+}
+
+async function tryMtprotoFallback(
+  post: string,
+  kind: 'video' | 'thumb',
+  rangeHeader: string | null,
+  signal: AbortSignal
+): Promise<{ response: NextResponse | null; error?: unknown }> {
+  if (!getMtprotoStatus().connected) return { response: null };
+  const [ch, msgIdStr] = post.split('/');
+  const msgId = Number.parseInt(msgIdStr, 10);
+  if (!ch || !Number.isFinite(msgId) || msgId <= 0) return { response: null };
+  try {
+    const mtRes = await streamMtprotoMessageMedia({
+      channel: ch,
+      msgId,
+      kind,
+      rangeHeader,
+      signal,
+    });
+    if (Buffer.isBuffer(mtRes.body)) {
+      return {
+        response: new NextResponse(new Uint8Array(mtRes.body), {
+          status: mtRes.status,
+          headers: mtRes.headers,
+        }),
+      };
+    }
+    return {
+      response: new NextResponse(mtRes.body, {
+        status: mtRes.status,
+        headers: mtRes.headers,
+      }),
+    };
+  } catch (err) {
+    return { response: null, error: err };
+  }
 }
 
 async function fetchMediaStream(
@@ -200,7 +237,6 @@ export async function GET(req: NextRequest) {
   const rawUrl = req.nextUrl.searchParams.get('url')?.trim() || '';
 
   try {
-
     const hasValidPost = /^[A-Za-z0-9_]{4,32}\/\d{1,12}$/.test(post);
     const hasValidUrl =
       Boolean(rawUrl) && isValidSafeMediaUrl(rawUrl) && isTelegramCdnUrl(rawUrl);
@@ -220,87 +256,100 @@ export async function GET(req: NextRequest) {
       (cacheValid ? (kind === 'thumb' ? cached.thumbUrl : cached.videoUrl) : undefined) ||
       (hasValidUrl ? rawUrl : undefined);
 
+    let tooBigBlocked = Boolean(cacheValid && cached?.tooBig && !targetUrl);
+    let mtprotoError: unknown = null;
+
     if (!targetUrl && hasValidPost) {
       const fresh = await resolveFreshPostMedia(post);
       targetUrl = kind === 'thumb' ? fresh.thumbUrl : fresh.videoUrl;
-      if (!targetUrl && fresh.tooBig && kind === 'video') {
-        if (getMtprotoStatus().connected) {
-          const [ch, msgIdStr] = post.split('/');
-          const mtRes = await streamMtprotoMessageMedia({
-            channel: ch,
-            msgId: Number.parseInt(msgIdStr, 10),
-            kind: 'video',
-            rangeHeader: req.headers.get('range'),
-            signal: req.signal,
-          });
-          if (Buffer.isBuffer(mtRes.body)) {
-            return new NextResponse(new Uint8Array(mtRes.body), {
-              status: mtRes.status,
-              headers: mtRes.headers,
-            });
-          }
-          return new NextResponse(mtRes.body, {
-            status: mtRes.status,
-            headers: mtRes.headers,
-          });
-        }
-        return NextResponse.json(
-          {
-            error: 'This video is currently unavailable for direct web streaming.',
-          },
-          { status: 422 }
+      if (!targetUrl) {
+        const mtAttempt = await tryMtprotoFallback(
+          post,
+          kind,
+          req.headers.get('range'),
+          req.signal
         );
+        if (mtAttempt.response) return mtAttempt.response;
+        if (mtAttempt.error) mtprotoError = mtAttempt.error;
+
+        if (fresh.tooBig && kind === 'video') {
+          tooBigBlocked = true;
+        }
       }
     }
 
     if (!targetUrl) {
+      if (mtprotoError) {
+        throw mtprotoError;
+      }
+      if (tooBigBlocked && kind === 'video') {
+        return NextResponse.json(
+          {
+            code: 'TELEGRAM_PREVIEW_TOO_BIG',
+            error:
+              'This video exceeds Telegram’s 20 MB public web preview limit. Connect 2GB+ MTProto Sync in Admin (/admin) to stream large files directly, or watch it in Telegram.',
+          },
+          { status: 422 }
+        );
+      }
       return NextResponse.json(
-        { error: 'Video stream not found.' },
+        {
+          code: 'TELEGRAM_POST_NOT_FOUND',
+          error:
+            'This video post is unavailable in Telegram web preview. Re-sync the channel in Admin or connect 2GB+ MTProto Sync.',
+        },
         { status: 404 }
       );
     }
 
     const rangeHeader = req.headers.get('range');
-    let mediaRes = await fetchMediaStream(targetUrl, rangeHeader, req.signal);
+    let mediaRes: Response | null = null;
+    let streamFetchError: unknown = null;
+    try {
+      mediaRes = await fetchMediaStream(targetUrl, rangeHeader, req.signal);
+    } catch (err) {
+      streamFetchError = err;
+    }
 
-    // If cached/initial CDN token expired or was rejected (403/404/410), refresh from t.me and retry once
-    if (!mediaRes.ok && mediaRes.status !== 206 && hasValidPost) {
-      const fresh = await resolveFreshPostMedia(post);
+    // If cached/initial CDN token expired, failed, or was rejected (403/404/410), refresh from t.me and retry once
+    if ((!mediaRes || (!mediaRes.ok && mediaRes.status !== 206)) && hasValidPost) {
+      const fresh = await resolveFreshPostMedia(post).catch(() => ({ fetchedAt: Date.now() } as CachedPostMedia));
       const refreshedUrl = kind === 'thumb' ? fresh.thumbUrl : fresh.videoUrl;
-      if (refreshedUrl && refreshedUrl !== targetUrl) {
+      if (refreshedUrl && (refreshedUrl !== targetUrl || streamFetchError)) {
         targetUrl = refreshedUrl;
-        mediaRes = await fetchMediaStream(targetUrl, rangeHeader, req.signal);
-      } else if (!refreshedUrl && fresh.tooBig && kind === 'video') {
-        if (getMtprotoStatus().connected) {
-          const [ch, msgIdStr] = post.split('/');
-          const mtRes = await streamMtprotoMessageMedia({
-            channel: ch,
-            msgId: Number.parseInt(msgIdStr, 10),
-            kind: 'video',
-            rangeHeader,
-            signal: req.signal,
-          });
-          if (Buffer.isBuffer(mtRes.body)) {
-            return new NextResponse(new Uint8Array(mtRes.body), {
-              status: mtRes.status,
-              headers: mtRes.headers,
-            });
-          }
-          return new NextResponse(mtRes.body, {
-            status: mtRes.status,
-            headers: mtRes.headers,
-          });
+        streamFetchError = null;
+        try {
+          mediaRes = await fetchMediaStream(targetUrl, rangeHeader, req.signal);
+        } catch (err) {
+          streamFetchError = err;
+          mediaRes = null;
         }
-        return NextResponse.json(
-          {
-            error: 'This video is currently unavailable for direct web streaming.',
-          },
-          { status: 422 }
-        );
+      }
+      if (!mediaRes || (!mediaRes.ok && mediaRes.status !== 206)) {
+        const mtAttempt = await tryMtprotoFallback(post, kind, rangeHeader, req.signal);
+        if (mtAttempt.response) return mtAttempt.response;
+        if (mtAttempt.error) {
+          throw mtAttempt.error;
+        }
+
+        if (fresh.tooBig && kind === 'video') {
+          return NextResponse.json(
+            {
+              code: 'TELEGRAM_PREVIEW_TOO_BIG',
+              error:
+                'This video exceeds Telegram’s 20 MB public web preview limit. Connect 2GB+ MTProto Sync in Admin (/admin) to stream large files directly, or watch it in Telegram.',
+            },
+            { status: 422 }
+          );
+        }
       }
     }
 
-    if (!mediaRes.ok && mediaRes.status !== 206) {
+    if (streamFetchError) {
+      throw streamFetchError;
+    }
+
+    if (!mediaRes || (!mediaRes.ok && mediaRes.status !== 206)) {
       return NextResponse.json(
         { error: 'Unable to load upstream media stream.' },
         { status: 502 }

@@ -2,6 +2,7 @@ import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { recordActivityLog } from '@/lib/activity-log';
 import { requireAdminRequest } from '@/lib/admin-auth';
+import { getAutoSyncStatusSnapshot, triggerAutoSyncIfDue } from '@/lib/auto-sync';
 import {
   getActiveWebhookSecret,
   getAdminPanelSettings,
@@ -61,12 +62,16 @@ export async function GET(req: NextRequest) {
       readCatalogStore(),
       getAdminPanelSettings(),
     ]);
+    if (settings.autoSyncInterval !== 'manual') {
+      triggerAutoSyncIfDue({ revalidate: true });
+    }
     const mtproto = getMtprotoStatus();
     if (mtproto.connected && settings.autoWarmStreams) {
       void warmMtprotoVideosInBackground(store.videos);
     }
 
     if (isAdminRequest) {
+      const autoSync = await getAutoSyncStatusSnapshot();
       return NextResponse.json(
         {
           ...store,
@@ -74,6 +79,7 @@ export async function GET(req: NextRequest) {
           hasWebhookSecret: Boolean(getActiveWebhookSecret()),
           mtproto,
           settings,
+          autoSync,
           envFlags: {
             apiId: Boolean(process.env.TELEGRAM_API_ID?.trim()),
             apiHash: Boolean(process.env.TELEGRAM_API_HASH?.trim()),

@@ -1,6 +1,7 @@
 import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminRequest } from '@/lib/admin-auth';
+import { ensureAutoSyncScheduler, getAutoSyncStatusSnapshot } from '@/lib/auto-sync';
 import { syncChannelFromTelegram } from '@/lib/channel-store';
 import { getMtprotoStatus } from '@/lib/mtproto-client';
 import { checkRateLimit, getClientIp, verifySameOriginRequest } from '@/lib/security';
@@ -41,18 +42,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: result.error }, { status: result.status });
     }
 
+    ensureAutoSyncScheduler();
     try {
       revalidatePath('/');
     } catch {
       // Ignore
     }
 
+    const autoSync = await getAutoSyncStatusSnapshot();
     return NextResponse.json({
       channel: result.channel,
       videos: result.videos,
       syncNote: result.syncNote,
       hasBotToken: result.hasBotToken,
       mtproto: getMtprotoStatus(),
+      autoSync,
     });
   } catch (error) {
     console.error('Telegram sync route error:', error);

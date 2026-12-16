@@ -80,6 +80,11 @@ export default function TeleFlixApp({ initialVideos }: TeleFlixAppProps) {
     };
 
     void syncCatalog();
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncCatalog();
+      }
+    }, 60_000);
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         void syncCatalog();
@@ -92,6 +97,7 @@ export default function TeleFlixApp({ initialVideos }: TeleFlixAppProps) {
     window.addEventListener('focus', onFocus);
     return () => {
       active = false;
+      window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onFocus);
     };

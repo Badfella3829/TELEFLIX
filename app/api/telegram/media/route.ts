@@ -75,8 +75,9 @@ export async function GET(req: NextRequest) {
       }
       return NextResponse.json(
         {
+          code: isTooBig ? 'TELEGRAM_BOT_TOO_BIG' : 'TELEGRAM_BOT_NOT_FOUND',
           error: isTooBig
-            ? 'This video format is currently unavailable for direct playback.'
+            ? 'This video exceeds Telegram’s 20 MB Bot API limit. Connect 2GB+ MTProto Sync in Admin (/admin) to stream files up to 2GB+.'
             : 'Requested media could not be found.',
         },
         { status: isTooBig ? 413 : 404 }

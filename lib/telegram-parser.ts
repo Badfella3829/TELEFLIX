@@ -503,7 +503,7 @@ export function parsePublicChannelHtml(
     const parsed = parseTelegramCaption(rawCaption, undefined, 'Channel Uploads');
 
     const tooBigNotice = !videoUrl && block.includes('tgme_widget_message_video_player')
-      ? 'Media exceeds Telegram web preview limit (20 MB). Connect a Bot Token to stream directly.'
+      ? 'Media exceeds Telegram web preview limit (20 MB). Connect 2GB+ MTProto Sync in Admin to stream directly.'
       : undefined;
 
     videos.push({

@@ -59,7 +59,12 @@ function VideoPlayerInner({
   const scrubBarRef = useRef<HTMLDivElement>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appliedResumeRef = useRef<string | null>(null);
+  const lastKnownTimeRef = useRef<number>(0);
+  const resumeOverrideRef = useRef<number | null>(null);
+  const autoRecoveryCountRef = useRef<number>(0);
+  const lastRecoveryTimeRef = useRef<number>(0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
@@ -102,6 +107,19 @@ function VideoPlayerInner({
     () => getProxiedThumbUrl(video.thumbnailUrl),
     [video.thumbnailUrl]
   );
+  const externalTelegramUrl = useMemo(() => {
+    if (!baseStreamUrl.startsWith('/api/telegram/public-media')) return null;
+    try {
+      const parsed = new URL(baseStreamUrl, 'http://localhost');
+      const post = parsed.searchParams.get('post')?.trim();
+      if (post && /^[A-Za-z0-9_]{4,32}\/\d{1,12}$/.test(post)) {
+        return `https://t.me/${post}`;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }, [baseStreamUrl]);
 
   const nextVideo = useMemo(() => {
     if (queue.length <= 1) return null;
@@ -289,6 +307,7 @@ function VideoPlayerInner({
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prevOverflow;
+      if (autoRetryTimerRef.current) clearTimeout(autoRetryTimerRef.current);
     };
   }, []);
 
@@ -414,6 +433,13 @@ function VideoPlayerInner({
                 el.muted = isMuted;
                 el.playbackRate = playbackRate;
                 if (
+                  resumeOverrideRef.current !== null &&
+                  resumeOverrideRef.current > 0 &&
+                  (!Number.isFinite(d) || d <= 0 || resumeOverrideRef.current < d - 1)
+                ) {
+                  el.currentTime = resumeOverrideRef.current;
+                  resumeOverrideRef.current = null;
+                } else if (
                   savedProgress &&
                   appliedResumeRef.current !== video.id &&
                   savedProgress.percent > 3 &&
@@ -434,6 +460,7 @@ function VideoPlayerInner({
                 const el = e.currentTarget;
                 const d = Number.isFinite(el.duration) ? el.duration : totalDuration;
                 setCurrentTime(el.currentTime);
+                lastKnownTimeRef.current = el.currentTime;
                 if (d > 0) {
                   onProgressUpdate(video.id, el.currentTime, d);
                 }
@@ -450,6 +477,13 @@ function VideoPlayerInner({
                 const el = e.currentTarget;
                 const ct = el.currentTime;
                 const d = Number.isFinite(el.duration) ? el.duration : totalDuration;
+                lastKnownTimeRef.current = ct;
+                if (
+                  autoRecoveryCountRef.current > 0 &&
+                  ct - lastRecoveryTimeRef.current > 5
+                ) {
+                  autoRecoveryCountRef.current = 0;
+                }
                 setCurrentTime(ct);
                 if (d > 0) {
                   onProgressUpdate(video.id, ct, d);
@@ -471,19 +505,38 @@ function VideoPlayerInner({
                 }
               }}
               onError={(e) => {
-                setIsBuffering(false);
                 const videoEl = e.currentTarget;
                 const mediaErrCode = videoEl.error?.code;
+                const currentPos = Math.max(lastKnownTimeRef.current, videoEl.currentTime || 0);
                 const fallbackMsg =
                   'This video stream could not be decoded directly in your browser.';
-                setMediaError(fallbackMsg);
+
+                const triggerAutoRecover = () => {
+                  if (autoRecoveryCountRef.current >= 2) return false;
+                  autoRecoveryCountRef.current += 1;
+                  lastRecoveryTimeRef.current = currentPos;
+                  resumeOverrideRef.current = currentPos > 0.5 ? currentPos : null;
+                  setIsBuffering(true);
+                  if (autoRetryTimerRef.current) clearTimeout(autoRetryTimerRef.current);
+                  autoRetryTimerRef.current = setTimeout(() => {
+                    setRetryCount((c) => c + 1);
+                  }, 700);
+                  return true;
+                };
+
                 if (streamUrl.startsWith('/api/telegram/')) {
                   fetch(streamUrl, {
                     headers: { Range: 'bytes=0-1' },
                     signal: AbortSignal.timeout(20000),
                   })
                     .then(async (res) => {
+                      const isTransientStatus =
+                        res.status === 502 || res.status === 503 || res.status === 504;
                       if (!res.ok && res.status !== 206) {
+                        if (isTransientStatus && triggerAutoRecover()) {
+                          return;
+                        }
+                        setIsBuffering(false);
                         const data = (await res.json().catch(() => null)) as {
                           error?: string;
                         } | null;
@@ -493,16 +546,40 @@ function VideoPlayerInner({
                           setMediaError(
                             'This video stream is temporarily unavailable. Please try again later.'
                           );
+                        } else {
+                          setMediaError(fallbackMsg);
                         }
+                      } else if (mediaErrCode === 2 && triggerAutoRecover()) {
+                        return;
                       } else if (mediaErrCode === 3 || mediaErrCode === 4) {
+                        setIsBuffering(false);
                         setMediaError(
-                          'Your browser cannot decode this video format or codec. Please try another browser or title.'
+                          'Your browser cannot decode this video codec or container (such as HEVC/x265, 10-bit, or MKV). Try another browser or watch the file in Telegram.'
                         );
+                      } else {
+                        setIsBuffering(false);
+                        setMediaError(fallbackMsg);
                       }
                     })
-                    .catch(() => {});
-                } else if (mediaErrCode === 3 || mediaErrCode === 4) {
-                  setMediaError('Your browser could not decode this video format or codec.');
+                    .catch(() => {
+                      if (!triggerAutoRecover()) {
+                        setIsBuffering(false);
+                        setMediaError(
+                          'Connection interrupted while streaming this video. Click Retry Stream to resume.'
+                        );
+                      }
+                    });
+                } else if (mediaErrCode === 2 && triggerAutoRecover()) {
+                  return;
+                } else {
+                  setIsBuffering(false);
+                  if (mediaErrCode === 3 || mediaErrCode === 4) {
+                    setMediaError(
+                      'Your browser cannot decode this video codec or container.'
+                    );
+                  } else {
+                    setMediaError(fallbackMsg);
+                  }
                 }
               }}
               className={`w-full h-full max-h-screen cursor-pointer transition-all duration-200 ${
@@ -579,14 +656,45 @@ function VideoPlayerInner({
                     <button
                       type="button"
                       onClick={() => {
+                        resumeOverrideRef.current =
+                          lastKnownTimeRef.current > 0.5 ? lastKnownTimeRef.current : null;
+                        autoRecoveryCountRef.current = 0;
                         setMediaError(null);
                         setIsBuffering(true);
                         setRetryCount((c) => c + 1);
                       }}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#E50914] hover:bg-[#F6121D] text-white text-sm font-semibold rounded-md transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#E50914] hover:bg-[#F6121D] text-white text-xs sm:text-sm font-semibold rounded-md transition-colors cursor-pointer"
                     >
                       <RefreshCw className="w-4 h-4" />
                       <span>Retry Stream</span>
+                    </button>
+                  )}
+                  {externalTelegramUrl && (
+                    <a
+                      href={externalTelegramUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-white/12 hover:bg-white/20 text-white text-xs sm:text-sm font-medium rounded-md transition-colors"
+                    >
+                      <span>Open in Telegram</span>
+                    </a>
+                  )}
+                  {(!streamUrl || streamUrl.startsWith('/api/telegram/')) && (
+                    <a
+                      href="/admin"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 border border-white/15 hover:bg-white/10 text-zinc-200 hover:text-white text-xs sm:text-sm font-medium rounded-md transition-colors"
+                    >
+                      <span>Admin 2GB+ Setup</span>
+                    </a>
+                  )}
+                  {nextVideo && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectVideo(nextVideo)}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-zinc-200 text-xs sm:text-sm font-medium rounded-md transition-colors cursor-pointer"
+                    >
+                      <SkipForward className="w-4 h-4" />
+                      <span>Next Video</span>
                     </button>
                   )}
                 </div>

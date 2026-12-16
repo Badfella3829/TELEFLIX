@@ -16,7 +16,8 @@ import {
 } from 'lucide-react';
 import type { ActivityCategory, ActivityLogEntry } from '@/lib/activity-log';
 import type { PublicOperatorSummary } from '@/lib/admin-auth';
-import type { AdminPanelSettings } from '@/lib/channel-store';
+import type { AutoSyncRuntimeStatus } from '@/lib/auto-sync';
+import type { AdminPanelSettings, AutoSyncInterval } from '@/lib/channel-store';
 import type { ChannelConfig } from '@/lib/telegram-parser';
 
 export interface WebhookStatusInfo {
@@ -253,6 +254,7 @@ export function WebhookManagementSection({
 export function SyncManagementSection({
   channel,
   settings,
+  autoSync,
   syncLogs,
   isLoading,
   onRefreshFeed,
@@ -261,23 +263,42 @@ export function SyncManagementSection({
 }: {
   channel: ChannelConfig;
   settings: AdminPanelSettings;
+  autoSync?: AutoSyncRuntimeStatus | null;
   syncLogs: ActivityLogEntry[];
   isLoading: boolean;
   onRefreshFeed: () => Promise<void>;
   onRestoreDemo: () => Promise<void>;
-  onUpdateSettings: (patch: Partial<AdminPanelSettings>) => Promise<void>;
+  onUpdateSettings: (patch: Partial<AdminPanelSettings> & { runNow?: boolean }) => Promise<void>;
 }) {
+  const autoSyncEnabled = settings.autoSyncInterval !== 'manual';
+
   return (
     <div className="space-y-5">
       <div className="bg-[#121216] border border-white/10 rounded-xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <p className="text-xs text-zinc-400">Active Catalog Source</p>
+          <div className="flex items-center gap-2">
+            <p className="text-xs text-zinc-400">Active Catalog Source</p>
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono uppercase ${
+                autoSyncEnabled && channel.syncMode !== 'demo'
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-white/8 text-zinc-400 border border-white/10'
+              }`}
+            >
+              {autoSyncEnabled && channel.syncMode !== 'demo'
+                ? `Auto Sync · Every ${settings.autoSyncInterval}`
+                : 'Manual Sync'}
+            </span>
+          </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="font-display text-lg font-bold text-white">{channel.channelTitle}</h2>
             <span className="font-mono text-xs text-zinc-400">{channel.channelHandle}</span>
           </div>
           <p className="text-xs text-zinc-400 font-mono tabular-nums">
             Mode: {channel.syncMode} · Last synced: {new Date(channel.lastSyncedAt).toLocaleString()}
+            {autoSync?.nextRunAt && autoSyncEnabled && channel.syncMode !== 'demo'
+              ? ` · Next auto sync: ${new Date(autoSync.nextRunAt).toLocaleTimeString()}`
+              : ''}
           </p>
         </div>
 
@@ -303,15 +324,35 @@ export function SyncManagementSection({
         </div>
       </div>
 
-      {/* Sync Cadence Settings */}
+      {/* Auto Sync & Pre-Warming Settings */}
       <div className="bg-[#121216] border border-white/10 rounded-xl p-5 sm:p-6 space-y-4">
-        <div>
-          <h3 className="font-display text-sm font-semibold text-white">
-            Sync Cadence &amp; Pre-Warming
-          </h3>
-          <p className="text-xs text-zinc-400 mt-0.5">
-            Control automatic feed interval metadata and background chunk pre-warming for faster start times.
-          </p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="font-display text-sm font-semibold text-white">
+              Automatic Channel Sync &amp; Pre-Warming
+            </h3>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Automatically pulls new Telegram channel posts in the background and keeps the Home storefront fresh.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoSyncEnabled}
+            onClick={() =>
+              void onUpdateSettings({
+                autoSyncInterval: autoSyncEnabled ? 'manual' : '5m',
+                ...(autoSyncEnabled ? {} : { runNow: channel.syncMode !== 'demo' }),
+              })
+            }
+            className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer self-start sm:self-auto ${
+              autoSyncEnabled
+                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                : 'bg-white/10 hover:bg-white/15 text-zinc-200'
+            }`}
+          >
+            {autoSyncEnabled ? 'Auto Sync: ON' : 'Enable Auto Sync'}
+          </button>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -320,22 +361,28 @@ export function SyncManagementSection({
               htmlFor="sync-cadence-select"
               className="block text-xs font-medium text-zinc-300 mb-1.5"
             >
-              Sync Trigger Mode
+              Auto Sync Frequency
             </label>
             <select
               id="sync-cadence-select"
               value={settings.autoSyncInterval}
-              onChange={(e) =>
-                onUpdateSettings({
-                  autoSyncInterval: e.target.value as AdminPanelSettings['autoSyncInterval'],
-                })
-              }
+              onChange={(e) => {
+                const nextInterval = e.target.value as AutoSyncInterval;
+                void onUpdateSettings({
+                  autoSyncInterval: nextInterval,
+                  ...(nextInterval !== 'manual' && channel.syncMode !== 'demo'
+                    ? { runNow: true }
+                    : {}),
+                });
+              }}
               className="w-full px-3.5 py-2 bg-[#08080A] border border-white/12 rounded-lg text-sm text-white focus:outline-none focus:border-[#E50914]"
             >
-              <option value="manual">Manual + Live Webhook (Recommended)</option>
-              <option value="15m">Every 15 Minutes</option>
-              <option value="1h">Every 1 Hour</option>
-              <option value="6h">Every 6 Hours</option>
+              <option value="manual">Manual + Live Webhook (Off)</option>
+              <option value="1m">Every 1 Minute (Auto)</option>
+              <option value="5m">Every 5 Minutes (Auto)</option>
+              <option value="15m">Every 15 Minutes (Auto)</option>
+              <option value="1h">Every 1 Hour (Auto)</option>
+              <option value="6h">Every 6 Hours (Auto)</option>
             </select>
           </div>
 
@@ -361,6 +408,21 @@ export function SyncManagementSection({
             </button>
           </div>
         </div>
+
+        {autoSync?.lastMessage && (
+          <div
+            className={`rounded-lg border px-4 py-2.5 text-xs ${
+              autoSync.lastStatus === 'error'
+                ? 'border-red-500/30 bg-red-500/10 text-red-200'
+                : 'border-white/10 bg-[#08080A] text-zinc-300'
+            }`}
+          >
+            <span className="font-mono uppercase text-[10px] mr-2 text-zinc-400">
+              Last Auto Sync ({autoSync.lastStatus}):
+            </span>
+            <span>{autoSync.lastMessage}</span>
+          </div>
+        )}
       </div>
 
       {/* Recent Sync History */}

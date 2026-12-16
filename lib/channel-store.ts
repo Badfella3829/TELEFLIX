@@ -86,8 +86,10 @@ export interface CatalogStoreState {
   videos: VideoItem[];
 }
 
+export type AutoSyncInterval = 'manual' | '1m' | '5m' | '15m' | '1h' | '6h';
+
 export interface AdminPanelSettings {
-  autoSyncInterval: 'manual' | '15m' | '1h' | '6h';
+  autoSyncInterval: AutoSyncInterval;
   publicCatalogEnabled: boolean;
   autoWarmStreams: boolean;
   updatedAt: string;
@@ -106,24 +108,17 @@ interface StoredRuntimeSecrets {
 const globalRuntime = globalThis as typeof globalThis & {
   __teleflixBotToken?: string;
   __teleflixWebhookSecret?: string;
-  __teleflixRuntimeLoaded?: boolean;
   __teleflixCatalogCache?: CatalogStoreState;
   __teleflixSettingsCache?: AdminPanelSettings;
 };
 
 function ensureRuntimeSecretsLoaded(): void {
-  if (globalRuntime.__teleflixRuntimeLoaded) return;
-  globalRuntime.__teleflixRuntimeLoaded = true;
   const stored = readStorageJsonSync<StoredRuntimeSecrets>(RUNTIME_SECRETS_FILENAME);
   if (stored) {
-    if (!globalRuntime.__teleflixBotToken && typeof stored.botToken === 'string' && stored.botToken.trim()) {
+    if (typeof stored.botToken === 'string' && stored.botToken.trim()) {
       globalRuntime.__teleflixBotToken = stored.botToken.trim();
     }
-    if (
-      !globalRuntime.__teleflixWebhookSecret &&
-      typeof stored.webhookSecret === 'string' &&
-      stored.webhookSecret.trim()
-    ) {
+    if (typeof stored.webhookSecret === 'string' && stored.webhookSecret.trim()) {
       globalRuntime.__teleflixWebhookSecret = stored.webhookSecret.trim();
     }
   }
@@ -427,16 +422,24 @@ export async function deleteCatalogVideo(videoId: string): Promise<CatalogStoreS
   return nextState;
 }
 
+function isValidAutoSyncInterval(value: unknown): value is AutoSyncInterval {
+  return (
+    value === 'manual' ||
+    value === '1m' ||
+    value === '5m' ||
+    value === '15m' ||
+    value === '1h' ||
+    value === '6h'
+  );
+}
+
 export async function getAdminPanelSettings(): Promise<AdminPanelSettings> {
   const stored = await readStorageJson<Partial<AdminPanelSettings>>(SETTINGS_FILENAME);
   const source = stored || globalRuntime.__teleflixSettingsCache;
   const resolved: AdminPanelSettings = {
-    autoSyncInterval:
-      source?.autoSyncInterval === '15m' ||
-      source?.autoSyncInterval === '1h' ||
-      source?.autoSyncInterval === '6h'
-        ? source.autoSyncInterval
-        : 'manual',
+    autoSyncInterval: isValidAutoSyncInterval(source?.autoSyncInterval)
+      ? source.autoSyncInterval
+      : 'manual',
     publicCatalogEnabled: source?.publicCatalogEnabled !== false,
     autoWarmStreams: source?.autoWarmStreams !== false,
     updatedAt: typeof source?.updatedAt === 'string' ? source.updatedAt : new Date().toISOString(),
@@ -450,13 +453,9 @@ export async function updateAdminPanelSettings(
 ): Promise<AdminPanelSettings> {
   const current = await getAdminPanelSettings();
   const next: AdminPanelSettings = {
-    autoSyncInterval:
-      patch.autoSyncInterval === 'manual' ||
-      patch.autoSyncInterval === '15m' ||
-      patch.autoSyncInterval === '1h' ||
-      patch.autoSyncInterval === '6h'
-        ? patch.autoSyncInterval
-        : current.autoSyncInterval,
+    autoSyncInterval: isValidAutoSyncInterval(patch.autoSyncInterval)
+      ? patch.autoSyncInterval
+      : current.autoSyncInterval,
     publicCatalogEnabled:
       typeof patch.publicCatalogEnabled === 'boolean'
         ? patch.publicCatalogEnabled
@@ -518,10 +517,13 @@ export async function syncChannelFromTelegram(params: {
   channelInput?: string;
   botToken?: string;
   syncMode?: 'public' | 'bot' | 'mtproto';
+  source?: 'manual' | 'auto';
   timeoutMs?: number;
   retries?: number;
 }): Promise<SyncChannelResult> {
   const startedAt = Date.now();
+  const isAuto = params.source === 'auto';
+  const actionPrefix = isAuto ? 'Auto ' : '';
   const rawChannelInput = (params.channelInput || process.env.TELEGRAM_CHANNEL_ID || '').trim();
   const normalized = normalizeChannelInput(rawChannelInput);
 
@@ -529,7 +531,7 @@ export async function syncChannelFromTelegram(params: {
     void recordActivityLog({
       category: 'sync',
       status: 'warn',
-      action: 'Sync Validation Failed',
+      action: `${actionPrefix}Sync Validation Failed`,
       detail: normalized.error,
       channel: rawChannelInput || undefined,
       httpStatus: 400,
@@ -545,7 +547,7 @@ export async function syncChannelFromTelegram(params: {
         void recordActivityLog({
           category: 'sync',
           status: 'warn',
-          action: 'MTProto Sync Skipped',
+          action: `${actionPrefix}MTProto Sync Skipped`,
           detail: msg,
           channel: normalized.handle,
           httpStatus: 400,
@@ -571,7 +573,7 @@ export async function syncChannelFromTelegram(params: {
       void recordActivityLog({
         category: 'sync',
         status: 'ok',
-        action: 'MTProto Sync Complete',
+        action: isAuto ? 'Auto Sync Complete (MTProto)' : 'MTProto Sync Complete',
         detail: syncNote,
         channel: mtSynced.channel.channelHandle,
         httpStatus: 200,
@@ -590,7 +592,7 @@ export async function syncChannelFromTelegram(params: {
       void recordActivityLog({
         category: 'sync',
         status: 'error',
-        action: 'MTProto Sync Failed',
+        action: isAuto ? 'Auto Sync Failed (MTProto)' : 'MTProto Sync Failed',
         detail: isTimeout ? 'Telegram MTProto sync timed out.' : msg,
         channel: normalized.handle,
         httpStatus: isTimeout ? 504 : 400,
@@ -807,7 +809,7 @@ export async function syncChannelFromTelegram(params: {
       void recordActivityLog({
         category: 'sync',
         status: 'ok',
-        action: 'Bot API Sync Complete',
+        action: isAuto ? 'Auto Sync Complete (Bot API)' : 'Bot API Sync Complete',
         detail: syncNote,
         channel: nextState.channel.channelHandle,
         httpStatus: 200,
@@ -896,15 +898,20 @@ export async function syncChannelFromTelegram(params: {
 
     await writeCatalogStore(nextState);
 
-    const syncNote =
+    const unplayableCount = parsed.videos.filter((v) => Boolean(v.playableNotice)).length;
+    const baseNote =
       parsed.videos.length > 0
         ? `Synced ${parsed.videos.length} video${parsed.videos.length === 1 ? '' : 's'} from ${parsed.channelTitle}.`
         : `Connected to ${parsed.channelTitle}, but no recent video posts were found in its public preview.`;
+    const syncNote =
+      unplayableCount > 0 && !getMtprotoStatus().connected
+        ? `${baseNote} (${unplayableCount} ${unplayableCount === 1 ? 'file exceeds' : 'files exceed'} Telegram’s 20 MB web preview limit — connect 2GB+ MTProto Sync under API & Session Settings to stream directly.)`
+        : baseNote;
 
     void recordActivityLog({
       category: 'sync',
       status: 'ok',
-      action: 'Public Channel Sync Complete',
+      action: isAuto ? 'Auto Sync Complete (Public)' : 'Public Channel Sync Complete',
       detail: syncNote,
       channel: normalized.handle,
       httpStatus: 200,
@@ -933,7 +940,7 @@ export async function syncChannelFromTelegram(params: {
     void recordActivityLog({
       category: 'sync',
       status: 'error',
-      action: 'Telegram Sync Error',
+      action: isAuto ? 'Auto Sync Error' : 'Telegram Sync Error',
       detail: rawDetail || clientMsg,
       channel: normalized.handle,
       httpStatus: 502,
