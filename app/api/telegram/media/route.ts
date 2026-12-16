@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { recordActivityLog } from '@/lib/activity-log';
 import {
   fetchTelegramWithRetry,
   getActiveBotToken,
@@ -7,6 +8,7 @@ import {
   readCatalogStore,
 } from '@/lib/channel-store';
 import { getMtprotoStatus, streamMtprotoMessageMedia } from '@/lib/mtproto-client';
+import { redactSensitiveTokens } from '@/lib/security';
 
 interface TelegramFileResult {
   ok: boolean;
@@ -19,9 +21,11 @@ interface TelegramFileResult {
 }
 
 export async function GET(req: NextRequest) {
+  const startedAt = Date.now();
+  const fileId = req.nextUrl.searchParams.get('fileId')?.trim() || '';
+  const kind = req.nextUrl.searchParams.get('kind') || 'video';
+
   try {
-    const fileId = req.nextUrl.searchParams.get('fileId')?.trim() || '';
-    const kind = req.nextUrl.searchParams.get('kind') || 'video';
 
     if (!/^[A-Za-z0-9_-]{8,240}$/.test(fileId)) {
       return NextResponse.json({ error: 'Invalid media identifier.' }, { status: 400 });
@@ -165,16 +169,34 @@ export async function GET(req: NextRequest) {
     responseHeaders.set('Accept-Ranges', acceptRanges);
     responseHeaders.set('Cache-Control', 'private, max-age=3600');
 
+    if (kind === 'video' && (!rangeHeader || rangeHeader === 'bytes=0-' || mediaRes.status === 200)) {
+      void recordActivityLog({
+        category: 'stream',
+        status: 'ok',
+        action: 'Bot Media Stream',
+        detail: `Streaming file ${fileId.slice(0, 12)}…`,
+        httpStatus: mediaRes.status,
+        durationMs: Date.now() - startedAt,
+      });
+    }
+
     return new NextResponse(mediaRes.body, {
       status: mediaRes.status,
       headers: responseHeaders,
     });
   } catch (error) {
     const timedOut = isTimeoutOrNetworkError(error);
-    const safeMsg = (error instanceof Error ? error.message : String(error)).replace(
-      /\b\d{6,14}:[A-Za-z0-9_-]{20,}\b/g,
-      '[REDACTED_BOT_TOKEN]'
-    );
+    const safeMsg = redactSensitiveTokens(error instanceof Error ? error.message : String(error));
+    if (kind === 'video') {
+      void recordActivityLog({
+        category: 'stream',
+        status: 'error',
+        action: timedOut ? 'Bot Stream Timeout' : 'Bot Stream Error',
+        detail: safeMsg || 'Failed to load Bot API stream.',
+        httpStatus: timedOut ? 504 : 502,
+        durationMs: Date.now() - startedAt,
+      });
+    }
     if (timedOut) {
       console.warn('Telegram media proxy upstream timeout:', safeMsg);
     } else {

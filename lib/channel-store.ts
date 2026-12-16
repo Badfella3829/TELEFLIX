@@ -1,11 +1,13 @@
 import dns from 'node:dns';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { recordActivityLog } from './activity-log';
+import { ValidatedCatalogPatch } from './admin-helpers';
 import {
   getMtprotoStatus,
   syncChannelViaMtproto,
   warmMtprotoVideosInBackground,
 } from './mtproto-client';
+import { redactSensitiveTokens } from './security';
+import { readStorageJson, writeStorageJson } from './storage-dir';
 import {
   ChannelConfig,
   PublicVideoItem,
@@ -35,11 +37,19 @@ try {
 
 export function isTimeoutOrNetworkError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
+  const cause = (error as Error & { cause?: { code?: string; message?: string } }).cause;
+  const combined = `${error.name} ${error.message} ${cause?.code || ''} ${cause?.message || ''}`.toLowerCase();
   return (
     error.name === 'TimeoutError' ||
     error.name === 'AbortError' ||
-    error.message.toLowerCase().includes('timeout') ||
-    error.message.toLowerCase().includes('fetch failed')
+    combined.includes('timeout') ||
+    combined.includes('etimedout') ||
+    combined.includes('und_err_connect_timeout') ||
+    combined.includes('econnreset') ||
+    combined.includes('econnrefused') ||
+    combined.includes('enotfound') ||
+    combined.includes('eai_again') ||
+    combined.includes('fetch failed')
   );
 }
 
@@ -76,18 +86,22 @@ export interface CatalogStoreState {
   videos: VideoItem[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const CATALOG_FILE = path.resolve(DATA_DIR, 'teleflix-catalog.json');
-
-// Verify path confinement
-if (!CATALOG_FILE.startsWith(DATA_DIR + path.sep)) {
-  throw new Error('Invalid catalog storage path');
+export interface AdminPanelSettings {
+  autoSyncInterval: 'manual' | '15m' | '1h' | '6h';
+  publicCatalogEnabled: boolean;
+  autoWarmStreams: boolean;
+  updatedAt: string;
 }
+
+const CATALOG_FILENAME = 'teleflix-catalog.json';
+const SETTINGS_FILENAME = 'teleflix-settings.json';
 
 // Keep runtime-entered bot tokens strictly in server memory (never written to disk, never sent to client)
 const globalRuntime = globalThis as typeof globalThis & {
   __teleflixBotToken?: string;
   __teleflixWebhookSecret?: string;
+  __teleflixCatalogCache?: CatalogStoreState;
+  __teleflixSettingsCache?: AdminPanelSettings;
 };
 
 export function setRuntimeBotToken(token?: string): void {
@@ -284,15 +298,13 @@ export function getSeedCatalog(): CatalogStoreState {
 }
 
 export async function readCatalogStore(options?: { skipAutoSync?: boolean }): Promise<CatalogStoreState> {
-  let current: CatalogStoreState | null = null;
-  try {
-    const raw = await fs.readFile(CATALOG_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as CatalogStoreState;
+  let current: CatalogStoreState | null = globalRuntime.__teleflixCatalogCache || null;
+  if (!current) {
+    const parsed = await readStorageJson<CatalogStoreState>(CATALOG_FILENAME);
     if (parsed && parsed.channel && Array.isArray(parsed.videos)) {
       current = parsed;
+      globalRuntime.__teleflixCatalogCache = current;
     }
-  } catch {
-    // Initialize with curated demo catalog on first read
   }
 
   if (!current) {
@@ -320,8 +332,105 @@ export async function readCatalogStore(options?: { skipAutoSync?: boolean }): Pr
 }
 
 export async function writeCatalogStore(state: CatalogStoreState): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(CATALOG_FILE, JSON.stringify(state, null, 2), 'utf8');
+  globalRuntime.__teleflixCatalogCache = state;
+  await writeStorageJson(CATALOG_FILENAME, state);
+}
+
+export async function updateCatalogVideo(
+  videoId: string,
+  patch: ValidatedCatalogPatch
+): Promise<CatalogStoreState | null> {
+  const store = await readCatalogStore({ skipAutoSync: true });
+  const idx = store.videos.findIndex((v) => v.id === videoId);
+  if (idx === -1) return null;
+
+  const existing = store.videos[idx];
+  const updatedVideo: VideoItem = {
+    ...existing,
+    ...patch,
+  };
+  const nextVideos = [...store.videos];
+  nextVideos[idx] = updatedVideo;
+  const nextState: CatalogStoreState = {
+    channel: store.channel,
+    videos: nextVideos,
+  };
+  await writeCatalogStore(nextState);
+  void recordActivityLog({
+    category: 'catalog',
+    status: 'ok',
+    action: 'Updated Title',
+    detail: `Updated "${updatedVideo.title}" (${updatedVideo.category}).`,
+    channel: store.channel.channelHandle,
+  });
+  return nextState;
+}
+
+export async function deleteCatalogVideo(videoId: string): Promise<CatalogStoreState | null> {
+  const store = await readCatalogStore({ skipAutoSync: true });
+  const target = store.videos.find((v) => v.id === videoId);
+  if (!target) return null;
+
+  const nextState: CatalogStoreState = {
+    channel: store.channel,
+    videos: store.videos.filter((v) => v.id !== videoId),
+  };
+  await writeCatalogStore(nextState);
+  void recordActivityLog({
+    category: 'catalog',
+    status: 'warn',
+    action: 'Removed Title',
+    detail: `Removed "${target.title}" from catalog.`,
+    channel: store.channel.channelHandle,
+  });
+  return nextState;
+}
+
+export async function getAdminPanelSettings(): Promise<AdminPanelSettings> {
+  if (globalRuntime.__teleflixSettingsCache) {
+    return globalRuntime.__teleflixSettingsCache;
+  }
+  const stored = await readStorageJson<Partial<AdminPanelSettings>>(SETTINGS_FILENAME);
+  const resolved: AdminPanelSettings = {
+    autoSyncInterval:
+      stored?.autoSyncInterval === '15m' ||
+      stored?.autoSyncInterval === '1h' ||
+      stored?.autoSyncInterval === '6h'
+        ? stored.autoSyncInterval
+        : 'manual',
+    publicCatalogEnabled: stored?.publicCatalogEnabled !== false,
+    autoWarmStreams: stored?.autoWarmStreams !== false,
+    updatedAt: typeof stored?.updatedAt === 'string' ? stored.updatedAt : new Date().toISOString(),
+  };
+  globalRuntime.__teleflixSettingsCache = resolved;
+  return resolved;
+}
+
+export async function updateAdminPanelSettings(
+  patch: Partial<Pick<AdminPanelSettings, 'autoSyncInterval' | 'publicCatalogEnabled' | 'autoWarmStreams'>>
+): Promise<AdminPanelSettings> {
+  const current = await getAdminPanelSettings();
+  const next: AdminPanelSettings = {
+    autoSyncInterval:
+      patch.autoSyncInterval === 'manual' ||
+      patch.autoSyncInterval === '15m' ||
+      patch.autoSyncInterval === '1h' ||
+      patch.autoSyncInterval === '6h'
+        ? patch.autoSyncInterval
+        : current.autoSyncInterval,
+    publicCatalogEnabled:
+      typeof patch.publicCatalogEnabled === 'boolean'
+        ? patch.publicCatalogEnabled
+        : current.publicCatalogEnabled,
+    autoWarmStreams:
+      typeof patch.autoWarmStreams === 'boolean'
+        ? patch.autoWarmStreams
+        : current.autoWarmStreams,
+    updatedAt: new Date().toISOString(),
+  };
+  globalRuntime.__teleflixSettingsCache = next;
+  await writeStorageJson(SETTINGS_FILENAME, next);
+  return next;
 }
 
 interface TelegramApiResponse<T> {
@@ -357,6 +466,15 @@ export type SyncChannelResult =
       status: number;
     };
 
+async function safeParseTelegramJson<T>(res: Response): Promise<{ ok: true; data: T } | { ok: false; text: string }> {
+  const rawText = await res.text();
+  try {
+    return { ok: true, data: JSON.parse(rawText) as T };
+  } catch {
+    return { ok: false, text: redactSensitiveTokens(rawText).slice(0, 180) };
+  }
+}
+
 export async function syncChannelFromTelegram(params: {
   channelInput?: string;
   botToken?: string;
@@ -364,19 +482,39 @@ export async function syncChannelFromTelegram(params: {
   timeoutMs?: number;
   retries?: number;
 }): Promise<SyncChannelResult> {
+  const startedAt = Date.now();
   const rawChannelInput = (params.channelInput || process.env.TELEGRAM_CHANNEL_ID || '').trim();
   const normalized = normalizeChannelInput(rawChannelInput);
 
   if (!normalized.valid) {
+    void recordActivityLog({
+      category: 'sync',
+      status: 'warn',
+      action: 'Sync Validation Failed',
+      detail: normalized.error,
+      channel: rawChannelInput || undefined,
+      httpStatus: 400,
+      durationMs: Date.now() - startedAt,
+    });
     return { ok: false, error: normalized.error, status: 400 };
   }
 
   if (params.syncMode === 'mtproto') {
     try {
       if (!getMtprotoStatus().connected) {
+        const msg = 'Connect your Telegram MTProto session first under API & Session Settings.';
+        void recordActivityLog({
+          category: 'sync',
+          status: 'warn',
+          action: 'MTProto Sync Skipped',
+          detail: msg,
+          channel: normalized.handle,
+          httpStatus: 400,
+          durationMs: Date.now() - startedAt,
+        });
         return {
           ok: false,
-          error: 'Connect your Telegram MTProto session first under the 2GB+ Stream tab.',
+          error: msg,
           status: 400,
         };
       }
@@ -387,19 +525,38 @@ export async function syncChannelFromTelegram(params: {
       };
       await writeCatalogStore(nextState);
       void warmMtprotoVideosInBackground(nextState.videos);
+      const syncNote =
+        mtSynced.videos.length > 0
+          ? `Synced ${mtSynced.videos.length} video${mtSynced.videos.length === 1 ? '' : 's'} from ${mtSynced.channel.channelTitle} with 2GB+ MTProto streaming.`
+          : `Connected to ${mtSynced.channel.channelTitle} via MTProto, but no video posts were found.`;
+      void recordActivityLog({
+        category: 'sync',
+        status: 'ok',
+        action: 'MTProto Sync Complete',
+        detail: syncNote,
+        channel: mtSynced.channel.channelHandle,
+        httpStatus: 200,
+        durationMs: Date.now() - startedAt,
+      });
       return {
         ok: true,
         ...nextState,
-        syncNote:
-          mtSynced.videos.length > 0
-            ? `Synced ${mtSynced.videos.length} video${mtSynced.videos.length === 1 ? '' : 's'} from ${mtSynced.channel.channelTitle} with 2GB+ MTProto streaming.`
-            : `Connected to ${mtSynced.channel.channelTitle} via MTProto, but no video posts were found.`,
+        syncNote,
         hasBotToken: hasActiveBotToken(),
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'MTProto channel sync failed.';
+      const msg = redactSensitiveTokens(err instanceof Error ? err.message : 'MTProto channel sync failed.');
       const isTimeout = msg.toUpperCase().includes('TIMEOUT');
       console.warn('MTProto sync warning:', msg);
+      void recordActivityLog({
+        category: 'sync',
+        status: 'error',
+        action: 'MTProto Sync Failed',
+        detail: isTimeout ? 'Telegram MTProto sync timed out.' : msg,
+        channel: normalized.handle,
+        httpStatus: isTimeout ? 504 : 400,
+        durationMs: Date.now() - startedAt,
+      });
       return {
         ok: false,
         error: isTimeout
@@ -430,10 +587,20 @@ export async function syncChannelFromTelegram(params: {
   try {
     if (useBotMode) {
       if (!activeToken) {
+        const msg =
+          'A Telegram Bot Token is required for Bot API sync or private channels. Enter a BotFather token or set TELEGRAM_BOT_TOKEN in Secrets.';
+        void recordActivityLog({
+          category: 'sync',
+          status: 'warn',
+          action: 'Bot Sync Missing Token',
+          detail: msg,
+          channel: normalized.handle,
+          httpStatus: 400,
+          durationMs: Date.now() - startedAt,
+        });
         return {
           ok: false,
-          error:
-            'A Telegram Bot Token is required for Bot API sync or private channels. Enter a BotFather token or set TELEGRAM_BOT_TOKEN in Secrets.',
+          error: msg,
           status: 400,
         };
       }
@@ -444,14 +611,39 @@ export async function syncChannelFromTelegram(params: {
         {},
         { timeoutMs, retries }
       );
-      const chatData = (await chatRes.json()) as TelegramApiResponse<TelegramChatInfo>;
+      const parsedChat = await safeParseTelegramJson<TelegramApiResponse<TelegramChatInfo>>(chatRes);
+      if (!parsedChat.ok) {
+        const msg = `Telegram Bot API returned HTTP ${chatRes.status} (non-JSON response). Check your Bot Token or TELEGRAM_BOT_API_URL.`;
+        void recordActivityLog({
+          category: 'sync',
+          status: 'error',
+          action: 'Bot API Sync Failed',
+          detail: msg,
+          channel: normalized.handle,
+          httpStatus: 502,
+          durationMs: Date.now() - startedAt,
+        });
+        return { ok: false, error: msg, status: 502 };
+      }
 
+      const chatData = parsedChat.data;
       if (!chatData.ok || !chatData.result) {
+        const msg = redactSensitiveTokens(
+          chatData.description ||
+            'Telegram Bot could not access that channel. Make sure your Bot is added as an Administrator in the channel.'
+        );
+        void recordActivityLog({
+          category: 'sync',
+          status: 'error',
+          action: 'Bot Access Denied',
+          detail: msg,
+          channel: normalized.handle,
+          httpStatus: 400,
+          durationMs: Date.now() - startedAt,
+        });
         return {
           ok: false,
-          error:
-            chatData.description ||
-            'Telegram Bot could not access that channel. Make sure your Bot is added as an Administrator in the channel.',
+          error: msg,
           status: 400,
         };
       }
@@ -470,7 +662,8 @@ export async function syncChannelFromTelegram(params: {
         { timeoutMs, retries }
       );
 
-      const updatesData = (await updatesRes.json()) as TelegramApiResponse<TelegramUpdate[]>;
+      const parsedUpdates = await safeParseTelegramJson<TelegramApiResponse<TelegramUpdate[]>>(updatesRes);
+      const updatesData = parsedUpdates.ok ? parsedUpdates.data : { ok: false, result: [] };
       const existingStore = await readCatalogStore({ skipAutoSync: true });
 
       const channelTitle = chat.title || normalized.handle;
@@ -545,6 +738,15 @@ export async function syncChannelFromTelegram(params: {
       };
 
       await writeCatalogStore(nextState);
+      void recordActivityLog({
+        category: 'sync',
+        status: 'ok',
+        action: 'Bot API Sync Complete',
+        detail: syncNote,
+        channel: nextState.channel.channelHandle,
+        httpStatus: 200,
+        durationMs: Date.now() - startedAt,
+      });
       return {
         ok: true,
         ...nextState,
@@ -554,10 +756,11 @@ export async function syncChannelFromTelegram(params: {
     }
 
     if (!normalized.publicUrl) {
+      const msg =
+        'Numeric channel IDs require Bot API mode. Enter a public @username or provide a Bot Token.';
       return {
         ok: false,
-        error:
-          'Numeric channel IDs require Bot API mode. Enter a public @username or provide a Bot Token.',
+        error: msg,
         status: 400,
       };
     }
@@ -575,18 +778,38 @@ export async function syncChannelFromTelegram(params: {
     );
 
     if (!res.ok) {
+      const msg = `Could not reach public Telegram channel ${normalized.handle} (HTTP ${res.status}). Make sure the channel is public or use Bot API mode.`;
+      void recordActivityLog({
+        category: 'sync',
+        status: 'error',
+        action: 'Public Channel Unreachable',
+        detail: msg,
+        channel: normalized.handle,
+        httpStatus: res.status,
+        durationMs: Date.now() - startedAt,
+      });
       return {
         ok: false,
-        error: `Could not reach public Telegram channel ${normalized.handle} (HTTP ${res.status}). Make sure the channel is public or use Bot API mode.`,
+        error: msg,
         status: 502,
       };
     }
 
     const html = await res.text();
     if (!html.includes('tgme_channel_info') && !html.includes('tgme_page_title')) {
+      const msg = `Channel ${normalized.handle} does not have a public web preview. For private channels, switch to Bot API & Webhook or 2GB+ MTProto mode.`;
+      void recordActivityLog({
+        category: 'sync',
+        status: 'warn',
+        action: 'Public Preview Missing',
+        detail: msg,
+        channel: normalized.handle,
+        httpStatus: 404,
+        durationMs: Date.now() - startedAt,
+      });
       return {
         ok: false,
-        error: `Channel ${normalized.handle} does not have a public web preview. For private channels, switch to Bot API & Webhook mode.`,
+        error: msg,
         status: 404,
       };
     }
@@ -612,6 +835,16 @@ export async function syncChannelFromTelegram(params: {
         ? `Synced ${parsed.videos.length} video${parsed.videos.length === 1 ? '' : 's'} from ${parsed.channelTitle}.`
         : `Connected to ${parsed.channelTitle}, but no recent video posts were found in its public preview.`;
 
+    void recordActivityLog({
+      category: 'sync',
+      status: 'ok',
+      action: 'Public Channel Sync Complete',
+      detail: syncNote,
+      channel: normalized.handle,
+      httpStatus: 200,
+      durationMs: Date.now() - startedAt,
+    });
+
     return {
       ok: true,
       ...nextState,
@@ -620,19 +853,29 @@ export async function syncChannelFromTelegram(params: {
     };
   } catch (error) {
     const timedOut = isTimeoutOrNetworkError(error);
+    const rawDetail = redactSensitiveTokens(
+      error instanceof Error ? error.message : String(error)
+    );
     if (timedOut) {
-      console.warn(
-        'Telegram sync upstream timeout/network issue:',
-        error instanceof Error ? error.message : String(error)
-      );
+      console.warn('Telegram sync upstream timeout/network issue:', rawDetail);
     } else {
-      console.error('Telegram sync error:', error);
+      console.error('Telegram sync error:', rawDetail);
     }
+    const clientMsg = timedOut
+      ? 'Telegram request timed out. Please verify the channel is reachable and try again.'
+      : `Unable to sync with Telegram (${rawDetail || 'network error'}). Check your channel name or Bot Token.`;
+    void recordActivityLog({
+      category: 'sync',
+      status: 'error',
+      action: 'Telegram Sync Error',
+      detail: rawDetail || clientMsg,
+      channel: normalized.handle,
+      httpStatus: 502,
+      durationMs: Date.now() - startedAt,
+    });
     return {
       ok: false,
-      error: timedOut
-        ? 'Telegram request timed out. Please verify the channel is reachable and try again.'
-        : 'Unable to sync with Telegram right now. Check your channel name or Bot Token.',
+      error: clientMsg,
       status: 502,
     };
   }

@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { Api, TelegramClient, helpers } from 'telegram';
 import { LogLevel, Logger } from 'telegram/extensions/Logger';
 import { StringSession } from 'telegram/sessions';
+import { readStorageJson } from './storage-dir';
 import {
   ChannelConfig,
   VideoItem,
@@ -652,22 +651,22 @@ async function collectBotCandidateMessageIds(params: {
 
   // 1. Read any already-synced message IDs for this channel from local catalog store
   try {
-    const catalogPath = path.resolve(process.cwd(), '.data', 'teleflix-catalog.json');
-    const raw = await fs.readFile(catalogPath, 'utf8');
-    const parsed = JSON.parse(raw) as {
+    const parsed = await readStorageJson<{
       channel?: { channelHandle?: string };
       videos?: Array<{ telegramMessageId?: number }>;
-    };
-    const storedHandle = (parsed.channel?.channelHandle || '').toLowerCase();
-    const targetHandle = params.channelHandle.toLowerCase();
-    const altHandle = params.username ? `@${params.username.toLowerCase()}` : '';
-    if (
-      Array.isArray(parsed.videos) &&
-      (storedHandle === targetHandle || (altHandle && storedHandle === altHandle))
-    ) {
-      for (const v of parsed.videos) {
-        if (typeof v.telegramMessageId === 'number' && v.telegramMessageId > 0) {
-          idSet.add(v.telegramMessageId);
+    }>('teleflix-catalog.json');
+    if (parsed) {
+      const storedHandle = (parsed.channel?.channelHandle || '').toLowerCase();
+      const targetHandle = params.channelHandle.toLowerCase();
+      const altHandle = params.username ? `@${params.username.toLowerCase()}` : '';
+      if (
+        Array.isArray(parsed.videos) &&
+        (storedHandle === targetHandle || (altHandle && storedHandle === altHandle))
+      ) {
+        for (const v of parsed.videos) {
+          if (typeof v.telegramMessageId === 'number' && v.telegramMessageId > 0) {
+            idSet.add(v.telegramMessageId);
+          }
         }
       }
     }

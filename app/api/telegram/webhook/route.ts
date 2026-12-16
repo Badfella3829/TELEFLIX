@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { recordActivityLog } from '@/lib/activity-log';
 import {
   TelegramBotMessageLike,
   getActiveWebhookSecret,
@@ -22,11 +23,20 @@ function timingSafeEquals(a: string, b: string): boolean {
 }
 
 export async function POST(req: NextRequest) {
+  const startedAt = Date.now();
   try {
     const expectedSecret = getActiveWebhookSecret();
     if (expectedSecret) {
       const incomingSecret = req.headers.get('x-telegram-bot-api-secret-token') || '';
       if (!timingSafeEquals(incomingSecret, expectedSecret)) {
+        void recordActivityLog({
+          category: 'webhook',
+          status: 'warn',
+          action: 'Webhook Unauthorized',
+          detail: 'Rejected webhook POST with invalid secret header.',
+          httpStatus: 401,
+          durationMs: Date.now() - startedAt,
+        });
         return NextResponse.json({ error: 'Unauthorized webhook secret' }, { status: 401 });
       }
     }
@@ -63,9 +73,26 @@ export async function POST(req: NextRequest) {
     };
 
     await writeCatalogStore(updatedStore);
+    void recordActivityLog({
+      category: 'webhook',
+      status: 'ok',
+      action: update.edited_channel_post ? 'Webhook Post Updated' : 'Webhook Video Added',
+      detail: `Ingested "${mapped.title}" (post #${msg.message_id}).`,
+      channel: nextChannelHandle,
+      httpStatus: 200,
+      durationMs: Date.now() - startedAt,
+    });
     return NextResponse.json({ ok: true, added: mapped.id, title: mapped.title });
   } catch (error) {
     console.error('Telegram webhook error:', error);
+    void recordActivityLog({
+      category: 'webhook',
+      status: 'error',
+      action: 'Webhook Payload Error',
+      detail: 'Received malformed webhook update.',
+      httpStatus: 400,
+      durationMs: Date.now() - startedAt,
+    });
     return NextResponse.json({ error: 'Invalid webhook payload' }, { status: 400 });
   }
 }

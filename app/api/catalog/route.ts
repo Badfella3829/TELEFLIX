@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { recordActivityLog } from '@/lib/activity-log';
 import { requireAdminRequest } from '@/lib/admin-auth';
 import {
+  getAdminPanelSettings,
   getSeedCatalog,
   hasActiveBotToken,
   readCatalogStore,
@@ -30,6 +32,14 @@ export async function GET(req: NextRequest) {
     if (mode === 'demo') {
       const seed = getSeedCatalog();
       await writeCatalogStore(seed);
+      void recordActivityLog({
+        category: 'catalog',
+        status: 'ok',
+        action: 'Restored Sample Catalog',
+        detail: `Reset storefront catalog to ${seed.videos.length} sample titles.`,
+        channel: seed.channel.channelHandle,
+        httpStatus: 200,
+      });
       return NextResponse.json({
         ...seed,
         hasBotToken: hasActiveBotToken(),
@@ -37,9 +47,12 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const store = await readCatalogStore();
+    const [store, settings] = await Promise.all([
+      readCatalogStore(),
+      getAdminPanelSettings(),
+    ]);
     const mtproto = getMtprotoStatus();
-    if (mtproto.connected) {
+    if (mtproto.connected && settings.autoWarmStreams) {
       void warmMtprotoVideosInBackground(store.videos);
     }
 
@@ -48,7 +61,12 @@ export async function GET(req: NextRequest) {
         ...store,
         hasBotToken: hasActiveBotToken(),
         mtproto,
+        settings,
       });
+    }
+
+    if (!settings.publicCatalogEnabled) {
+      return NextResponse.json({ videos: [] });
     }
 
     return NextResponse.json(toPublicCatalogResponse(store));
@@ -138,6 +156,15 @@ export async function POST(req: NextRequest) {
     };
 
     await writeCatalogStore(updated);
+    void recordActivityLog({
+      category: 'catalog',
+      status: 'ok',
+      action: 'Added Catalog Title',
+      detail: `Imported "${newItem.title}" (${newItem.category}).`,
+      channel: store.channel.channelHandle,
+      httpStatus: 200,
+    });
+
     return NextResponse.json({
       ...updated,
       imported: newItem,

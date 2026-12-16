@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { recordActivityLog } from '@/lib/activity-log';
 import {
+  changeClaimedAdminPassword,
   claimInitialAdminPassword,
+  createAdminOperator,
+  deleteAdminOperator,
   extractBearerToken,
   getAdminAuthStatus,
   issueAdminToken,
-  verifyAdminPassword,
+  listAdminOperators,
+  requireAdminRequest,
+  verifyAdminLogin,
   verifyAdminToken,
 } from '@/lib/admin-auth';
 import { checkRateLimit, getClientIp, verifySameOriginRequest } from '@/lib/security';
@@ -12,11 +18,13 @@ import { checkRateLimit, getClientIp, verifySameOriginRequest } from '@/lib/secu
 export async function GET(req: NextRequest) {
   const status = await getAdminAuthStatus();
   const token = extractBearerToken(req);
-  const authenticated = verifyAdminToken(token);
+  const check = verifyAdminToken(token);
   return NextResponse.json({
-    authenticated,
+    authenticated: check.valid,
     configured: status.configured,
     source: status.source,
+    role: check.valid ? check.role || 'admin' : null,
+    label: check.valid ? check.label || 'Primary Admin' : null,
   });
 }
 
@@ -27,50 +35,166 @@ export async function POST(req: NextRequest) {
     }
 
     const clientIp = getClientIp(req);
-    const rl = checkRateLimit(`admin-auth:${clientIp}`, 15, 5 * 60 * 1000);
-    if (!rl.allowed) {
-      return NextResponse.json(
-        { error: `Too many login attempts. Try again in ${rl.retryAfterSec}s.` },
-        { status: 429 }
-      );
-    }
-
     const body = (await req.json()) as {
-      action?: 'claim' | 'login';
+      action?:
+        | 'claim'
+        | 'login'
+        | 'changePassword'
+        | 'listUsers'
+        | 'createUser'
+        | 'deleteUser';
       password?: string;
+      email?: string;
+      currentPassword?: string;
+      newPassword?: string;
+      name?: string;
+      role?: 'admin' | 'editor';
+      userId?: string;
     };
+
+    if (body.action === 'claim' || body.action === 'login') {
+      const rl = checkRateLimit(`admin-auth:${clientIp}`, 15, 5 * 60 * 1000);
+      if (!rl.allowed) {
+        return NextResponse.json(
+          { error: `Too many login attempts. Try again in ${rl.retryAfterSec}s.` },
+          { status: 429 }
+        );
+      }
+    }
 
     if (body.action === 'claim') {
       const res = await claimInitialAdminPassword(body.password || '');
       if (!res.ok) {
         return NextResponse.json({ error: res.error }, { status: res.status });
       }
-      const token = issueAdminToken();
+      const token = issueAdminToken({ role: 'admin', label: 'Primary Admin' });
       const status = await getAdminAuthStatus();
+      await recordActivityLog({
+        category: 'auth',
+        status: 'ok',
+        action: 'Admin Access Claimed',
+        detail: 'Primary administrator password configured.',
+        httpStatus: 200,
+      });
       return NextResponse.json({
         ok: true,
         token,
         configured: status.configured,
         source: status.source,
+        role: 'admin',
+        label: 'Primary Admin',
       });
     }
 
     if (body.action === 'login') {
-      const valid = await verifyAdminPassword(body.password || '');
-      if (!valid) {
+      const result = await verifyAdminLogin(body.password || '', body.email);
+      if (!result.valid) {
+        await recordActivityLog({
+          category: 'auth',
+          status: 'warn',
+          action: 'Failed Sign-In Attempt',
+          detail: body.email
+            ? `Failed operator sign-in for ${body.email.trim().toLowerCase()}.`
+            : 'Invalid primary admin password attempt.',
+          httpStatus: 401,
+        });
         return NextResponse.json(
-          { error: 'Invalid admin password.' },
+          { error: body.email ? 'Invalid operator email or password.' : 'Invalid admin password.' },
           { status: 401 }
         );
       }
-      const token = issueAdminToken();
+      const token = issueAdminToken({ role: result.role, label: result.label });
       const status = await getAdminAuthStatus();
+      await recordActivityLog({
+        category: 'auth',
+        status: 'ok',
+        action: 'Admin Sign-In',
+        detail: `${result.label} (${result.role}) unlocked the admin console.`,
+        httpStatus: 200,
+      });
       return NextResponse.json({
         ok: true,
         token,
         configured: status.configured,
         source: status.source,
+        role: result.role,
+        label: result.label,
       });
+    }
+
+    // Authenticated administrative actions
+    const auth = requireAdminRequest(req);
+    if (!auth.ok) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+    if (auth.role !== 'admin') {
+      return NextResponse.json(
+        { error: 'Primary Admin privileges are required for user and security changes.' },
+        { status: 403 }
+      );
+    }
+
+    if (body.action === 'changePassword') {
+      const result = await changeClaimedAdminPassword(
+        body.currentPassword || '',
+        body.newPassword || ''
+      );
+      if (!result.ok) {
+        return NextResponse.json({ error: result.error }, { status: result.status });
+      }
+      void recordActivityLog({
+        category: 'auth',
+        status: 'ok',
+        action: 'Admin Password Rotated',
+        detail: `${auth.label} updated the primary admin password.`,
+        httpStatus: 200,
+      });
+      return NextResponse.json({ ok: true, message: 'Admin password updated.' });
+    }
+
+    if (body.action === 'listUsers') {
+      const users = await listAdminOperators();
+      return NextResponse.json({ ok: true, users });
+    }
+
+    if (body.action === 'createUser') {
+      const result = await createAdminOperator({
+        name: body.name || '',
+        email: body.email || '',
+        role: body.role === 'editor' ? 'editor' : 'admin',
+        password: body.password || '',
+      });
+      if (!result.ok) {
+        return NextResponse.json({ error: result.error }, { status: result.status });
+      }
+      void recordActivityLog({
+        category: 'auth',
+        status: 'ok',
+        action: 'Operator Added',
+        detail: `Added ${result.operator.role} account for ${result.operator.email}.`,
+        httpStatus: 200,
+      });
+      const users = await listAdminOperators();
+      return NextResponse.json({ ok: true, operator: result.operator, users });
+    }
+
+    if (body.action === 'deleteUser') {
+      if (!body.userId) {
+        return NextResponse.json({ error: 'Operator ID is required.' }, { status: 400 });
+      }
+      const deleted = await deleteAdminOperator(body.userId);
+      if (!deleted) {
+        return NextResponse.json({ error: 'Operator not found.' }, { status: 404 });
+      }
+      void recordActivityLog({
+        category: 'auth',
+        status: 'warn',
+        action: 'Operator Removed',
+        detail: `Removed operator account (${body.userId.slice(0, 8)}).`,
+        httpStatus: 200,
+      });
+      const users = await listAdminOperators();
+      return NextResponse.json({ ok: true, users });
     }
 
     return NextResponse.json({ error: 'Invalid action.' }, { status: 400 });

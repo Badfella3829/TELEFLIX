@@ -145,6 +145,8 @@ export function isSafePublicHttpsUrl(rawUrl: string): boolean {
 
 export function redactSensitiveTokens(text: string): string {
   return text
-    .replace(/\b\d{6,14}:[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_BOT_TOKEN]')
+    .replace(/(\bbot)?\d{6,14}:[A-Za-z0-9_-]{20,}/g, (_match, botPrefix: string | undefined) =>
+      `${botPrefix || ''}[REDACTED_BOT_TOKEN]`
+    )
     .replace(/\b[a-f0-9]{32}\b/gi, '[REDACTED_HASH]');
 }

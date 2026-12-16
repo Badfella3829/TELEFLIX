@@ -3,7 +3,7 @@ import type { Metadata } from 'next';
 import AdminConsole from '@/components/AdminConsole';
 
 export const metadata: Metadata = {
-  title: 'Admin Console — TeleFlix',
+  title: 'TELEFLIX ADMIN — Private',
   robots: { index: false, follow: false },
 };
 

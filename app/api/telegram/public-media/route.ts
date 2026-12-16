@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { recordActivityLog } from '@/lib/activity-log';
 import { fetchTelegramWithRetry, isTimeoutOrNetworkError } from '@/lib/channel-store';
 import { getMtprotoStatus, streamMtprotoMessageMedia } from '@/lib/mtproto-client';
 import {
@@ -193,10 +194,12 @@ async function fetchMediaStream(
 }
 
 export async function GET(req: NextRequest) {
+  const startedAt = Date.now();
+  const post = req.nextUrl.searchParams.get('post')?.trim() || '';
+  const kind = req.nextUrl.searchParams.get('kind') === 'thumb' ? 'thumb' : 'video';
+  const rawUrl = req.nextUrl.searchParams.get('url')?.trim() || '';
+
   try {
-    const post = req.nextUrl.searchParams.get('post')?.trim() || '';
-    const kind = req.nextUrl.searchParams.get('kind') === 'thumb' ? 'thumb' : 'video';
-    const rawUrl = req.nextUrl.searchParams.get('url')?.trim() || '';
 
     const hasValidPost = /^[A-Za-z0-9_]{4,32}\/\d{1,12}$/.test(post);
     const hasValidUrl =
@@ -320,12 +323,35 @@ export async function GET(req: NextRequest) {
     responseHeaders.set('Accept-Ranges', acceptRanges);
     responseHeaders.set('Cache-Control', 'private, max-age=1800');
 
+    if (kind === 'video' && (!rangeHeader || rangeHeader === 'bytes=0-' || mediaRes.status === 200)) {
+      void recordActivityLog({
+        category: 'stream',
+        status: 'ok',
+        action: 'Public Media Stream',
+        detail: post ? `Streaming ${post}` : 'Streaming Telegram CDN clip',
+        channel: post ? `@${post.split('/')[0]}` : undefined,
+        httpStatus: mediaRes.status,
+        durationMs: Date.now() - startedAt,
+      });
+    }
+
     return new NextResponse(mediaRes.body, {
       status: mediaRes.status,
       headers: responseHeaders,
     });
   } catch (error) {
     const timedOut = isTimeoutOrNetworkError(error);
+    if (kind === 'video') {
+      void recordActivityLog({
+        category: 'stream',
+        status: 'error',
+        action: timedOut ? 'Public Stream Timeout' : 'Public Stream Error',
+        detail: error instanceof Error ? error.message : String(error),
+        channel: post ? `@${post.split('/')[0]}` : undefined,
+        httpStatus: timedOut ? 504 : 502,
+        durationMs: Date.now() - startedAt,
+      });
+    }
     if (timedOut) {
       console.warn(
         'Telegram public media proxy timeout:',
