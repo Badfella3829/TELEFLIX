@@ -264,6 +264,14 @@ export default function AdminAuthGate({
                   {isClaimMode ? 'Claim Admin Access' : 'Unlock Admin Panel'}
                 </span>
               </button>
+
+              {!isClaimMode && (
+                <p className="text-[11px] text-zinc-500 text-center">
+                  {authStatus?.source === 'env'
+                    ? 'Master password is set via server ADMIN_PASSCODE secret, or sign in with an Operator Account.'
+                    : 'Enter your claimed master admin password or an assigned Operator Account.'}
+                </p>
+              )}
             </form>
           )}
         </div>

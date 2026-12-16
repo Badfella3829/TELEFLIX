@@ -1,0 +1,13 @@
+[
+  {
+    "id": "924ccc91-39a2-4c91-90bd-23a431b37a66",
+    "timestamp": "2026-12-16T08:50:03.660Z",
+    "category": "sync",
+    "status": "warn",
+    "action": "Sync Validation Failed",
+    "detail": "Enter a valid Telegram username (e.g. @mychannel or t.me/mychannel) or numeric -100... channel ID.",
+    "channel": "1005995382685",
+    "httpStatus": 400,
+    "durationMs": 1
+  }
+]

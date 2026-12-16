@@ -62,6 +62,14 @@ export async function GET(req: NextRequest) {
         hasBotToken: hasActiveBotToken(),
         mtproto,
         settings,
+        envFlags: {
+          apiId: Boolean(process.env.TELEGRAM_API_ID?.trim()),
+          apiHash: Boolean(process.env.TELEGRAM_API_HASH?.trim()),
+          botToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+          sessionString: Boolean(process.env.TELEGRAM_SESSION?.trim()),
+          webhookSecret: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET?.trim()),
+          customBotApiUrl: Boolean(process.env.TELEGRAM_BOT_API_URL?.trim()),
+        },
       });
     }
 

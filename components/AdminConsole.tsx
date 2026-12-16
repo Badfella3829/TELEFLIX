@@ -57,12 +57,22 @@ interface MtprotoClientStatus {
   mode: 'user' | 'bot' | 'none';
 }
 
+interface EnvFlagsStatus {
+  apiId: boolean;
+  apiHash: boolean;
+  botToken: boolean;
+  sessionString: boolean;
+  webhookSecret: boolean;
+  customBotApiUrl: boolean;
+}
+
 interface AdminCatalogPayload {
   channel: ChannelConfig;
   videos: VideoItem[];
   hasBotToken: boolean;
   mtproto: MtprotoClientStatus;
   settings?: AdminPanelSettings;
+  envFlags?: EnvFlagsStatus;
 }
 
 const DEFAULT_SETTINGS: AdminPanelSettings = {
@@ -362,14 +372,15 @@ export default function AdminConsole() {
       setSuccessMsg(
         data.syncNote || `Synced ${data.videos.length} videos from ${data.channel.channelTitle}.`
       );
-      setCatalog({
+      setCatalog((prev) => ({
+        ...prev,
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
         mtproto:
           data.mtproto ||
-          catalog?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
-      });
+          prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
+      }));
       void fetchLogs();
     } catch {
       setErrorMsg('Network error while connecting to Telegram.');
@@ -406,12 +417,15 @@ export default function AdminConsole() {
       setSuccessMsg(
         data.syncNote || `Synced ${data.videos.length} videos from ${data.channel.channelTitle}.`
       );
-      setCatalog({
+      setCatalog((prev) => ({
+        ...prev,
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
-        mtproto: data.mtproto || catalog.mtproto,
-      });
+        mtproto:
+          data.mtproto ||
+          prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
+      }));
       void fetchLogs();
     } catch {
       setErrorMsg('Network error refreshing Telegram channel.');
@@ -455,14 +469,15 @@ export default function AdminConsole() {
       setSuccessMsg(
         data.syncNote || `Connected to ${data.channel.channelTitle} via Bot API.`
       );
-      setCatalog({
+      setCatalog((prev) => ({
+        ...prev,
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
         mtproto:
           data.mtproto ||
-          catalog?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
-      });
+          prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
+      }));
       void fetchLogs();
     } catch {
       setErrorMsg('Network error during Bot API sync.');
@@ -498,14 +513,15 @@ export default function AdminConsole() {
         return;
       }
       setSuccessMsg(data.syncNote || `Synced ${data.videos.length} videos with 2GB+ streaming.`);
-      setCatalog({
+      setCatalog((prev) => ({
+        ...prev,
         channel: data.channel,
         videos: data.videos,
         hasBotToken: Boolean(data.hasBotToken),
         mtproto:
           data.mtproto ||
-          catalog?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
-      });
+          prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
+      }));
       void fetchLogs();
     } catch {
       setErrorMsg('Network error syncing channel via MTProto.');
@@ -748,14 +764,15 @@ export default function AdminConsole() {
       const data = await res.json();
       if (res.ok) {
         setSuccessMsg('Restored Cinema Vault sample catalog.');
-        setCatalog({
+        setCatalog((prev) => ({
+          ...prev,
           channel: data.channel,
           videos: data.videos,
           hasBotToken: Boolean(data.hasBotToken),
           mtproto:
             data.mtproto ||
-            catalog?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
-        });
+            prev?.mtproto || { connected: false, hasApiCredentials: false, mode: 'none' },
+        }));
         void fetchLogs();
       }
     } finally {
@@ -845,9 +862,10 @@ export default function AdminConsole() {
     );
   }
 
-  const { channel, videos, hasBotToken, mtproto: mtprotoStatus } = catalog;
+  const { channel, videos, hasBotToken, mtproto: mtprotoStatus, envFlags } = catalog;
   const activeNavItem = NAV_ITEMS.find((n) => n.id === activeSection) || NAV_ITEMS[0];
   const syncOnlyLogs = logs.filter((l) => l.category === 'sync');
+  const webhookOnlyLogs = logs.filter((l) => l.category === 'webhook');
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-[#0C0C10] border-r border-white/10">
@@ -1174,26 +1192,58 @@ export default function AdminConsole() {
           {/* 2. Telegram Channel Connection */}
           {activeSection === 'channel' && (
             <div className="space-y-5">
-              <div className="bg-[#121216] border border-white/10 rounded-xl overflow-hidden">
-                <div className="px-6 py-4 border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-base font-semibold text-white">
-                      Connect &amp; Sync Telegram Channel
-                    </h2>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      Choose how TeleFlix reads video posts from your Telegram channel.
-                    </p>
+              {/* Current Connected Channel Summary */}
+              <div className="bg-[#121216] border border-white/10 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="font-display text-base font-semibold text-white">
+                      {channel.channelTitle}
+                    </span>
+                    <span className="font-mono text-xs text-zinc-400">
+                      {channel.channelHandle}
+                    </span>
+                    {channel.subscriberLabel && (
+                      <span className="text-xs text-zinc-400 tabular-nums">
+                        · {channel.subscriberLabel}
+                      </span>
+                    )}
                   </div>
+                  <p className="text-xs text-zinc-400 font-mono tabular-nums">
+                    Engine: {metrics.syncModeLabel} · {videos.length} titles · Synced{' '}
+                    {new Date(channel.lastSyncedAt).toLocaleString()}
+                  </p>
+                </div>
 
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRefreshActiveFeed}
+                    disabled={isLoading || channel.syncMode === 'demo'}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#E50914] hover:bg-[#F6121D] disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh Active Feed</span>
+                  </button>
                   <button
                     type="button"
                     onClick={handleRestoreDemo}
                     disabled={isLoading}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/8 hover:bg-white/15 text-xs text-zinc-200 cursor-pointer self-start sm:self-auto"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-white/8 hover:bg-white/15 text-xs text-zinc-200 cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>Restore Sample</span>
                   </button>
+                </div>
+              </div>
+
+              <div className="bg-[#121216] border border-white/10 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-white/10">
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Connect &amp; Sync Telegram Channel
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Choose how TeleFlix reads video posts from your Telegram channel.
+                  </p>
                 </div>
 
                 <div className="px-6 pt-4">
@@ -1686,6 +1736,39 @@ export default function AdminConsole() {
                   </p>
                 </div>
               )}
+
+              {/* Server Secrets Matrix */}
+              <div className="pt-4 border-t border-white/10 space-y-3">
+                <h3 className="font-display text-sm font-semibold text-white">
+                  Server Environment Secrets Status
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+                  {[
+                    { key: 'TELEGRAM_API_ID', active: envFlags?.apiId ?? mtprotoStatus.hasApiCredentials },
+                    { key: 'TELEGRAM_API_HASH', active: envFlags?.apiHash ?? mtprotoStatus.hasApiCredentials },
+                    { key: 'TELEGRAM_BOT_TOKEN', active: envFlags?.botToken ?? hasBotToken },
+                    { key: 'TELEGRAM_SESSION', active: envFlags?.sessionString ?? mtprotoStatus.connected },
+                    { key: 'TELEGRAM_WEBHOOK_SECRET', active: envFlags?.webhookSecret ?? false },
+                    { key: 'TELEGRAM_BOT_API_URL', active: envFlags?.customBotApiUrl ?? false },
+                  ].map((item) => (
+                    <div
+                      key={item.key}
+                      className="rounded-lg bg-[#08080A] border border-white/8 px-3.5 py-2.5 flex items-center justify-between gap-2"
+                    >
+                      <span className="font-mono text-[11px] text-zinc-300 truncate">
+                        {item.key}
+                      </span>
+                      <span
+                        className={`font-mono text-[11px] shrink-0 ${
+                          item.active ? 'text-emerald-400' : 'text-zinc-500'
+                        }`}
+                      >
+                        {item.active ? 'Configured' : 'Not set'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
 
@@ -1695,6 +1778,7 @@ export default function AdminConsole() {
               webhookEndpoint={webhookEndpoint}
               hasBotToken={hasBotToken}
               webhookStatus={webhookStatus}
+              webhookLogs={webhookOnlyLogs}
               loadingWebhook={webhookLoading}
               onCheckStatus={() => void fetchWebhookStatus()}
               onRegisterWebhook={handleRegisterWebhook}

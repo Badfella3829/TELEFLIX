@@ -38,6 +38,7 @@ export function WebhookManagementSection({
   webhookEndpoint,
   hasBotToken,
   webhookStatus,
+  webhookLogs,
   loadingWebhook,
   onCheckStatus,
   onRegisterWebhook,
@@ -46,6 +47,7 @@ export function WebhookManagementSection({
   webhookEndpoint: string;
   hasBotToken: boolean;
   webhookStatus: WebhookStatusInfo | null;
+  webhookLogs: ActivityLogEntry[];
   loadingWebhook: boolean;
   onCheckStatus: () => void;
   onRegisterWebhook: (botToken?: string, webhookSecret?: string) => Promise<void>;
@@ -200,6 +202,48 @@ export function WebhookManagementSection({
           </button>
         </div>
       </form>
+
+      {/* Recent Webhook Deliveries */}
+      <div className="bg-[#121216] border border-white/10 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/10">
+          <h3 className="font-display text-sm font-semibold text-white">
+            Recent Webhook Activity ({webhookLogs.length})
+          </h3>
+        </div>
+        {webhookLogs.length === 0 ? (
+          <p className="p-6 text-xs text-zinc-400">
+            No webhook deliveries recorded yet. Once registered, new Telegram channel posts trigger automatic catalog updates here.
+          </p>
+        ) : (
+          <div className="divide-y divide-white/8">
+            {webhookLogs.slice(0, 10).map((log) => (
+              <div
+                key={log.id}
+                className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <span
+                    className={`font-mono text-[11px] uppercase mr-2 ${
+                      log.status === 'ok'
+                        ? 'text-emerald-400'
+                        : log.status === 'warn'
+                        ? 'text-amber-400'
+                        : 'text-red-400'
+                    }`}
+                  >
+                    {log.status}
+                  </span>
+                  <span className="font-medium text-white">{log.action}</span>
+                  <p className="text-zinc-400 truncate mt-0.5">{log.detail}</p>
+                </div>
+                <span className="font-mono tabular-nums text-[11px] text-zinc-500 shrink-0">
+                  {new Date(log.timestamp).toLocaleTimeString()}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -700,6 +744,20 @@ export function UserManagementSection({
             </button>
           </div>
         </form>
+      )}
+
+      {currentRole === 'admin' && authSource === 'env' && (
+        <div className="bg-[#121216] border border-white/10 rounded-xl p-5 flex items-start gap-3">
+          <KeyRound className="w-4 h-4 text-zinc-400 mt-0.5 shrink-0" />
+          <div>
+            <h3 className="font-display text-sm font-semibold text-white">
+              Master Password Managed via Server Secrets
+            </h3>
+            <p className="text-xs text-zinc-400 mt-1">
+              Primary admin sign-in uses the <span className="font-mono text-zinc-200">ADMIN_PASSCODE</span> environment variable. Update it in your Secrets settings whenever you want to rotate it.
+            </p>
+          </div>
+        </div>
       )}
     </div>
   );

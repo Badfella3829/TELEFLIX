@@ -5,6 +5,7 @@ import {
   Film,
   Loader2,
   Pencil,
+  Play,
   Plus,
   Search,
   Trash2,
@@ -12,7 +13,14 @@ import {
   X,
 } from 'lucide-react';
 import { filterAdminCatalogVideos } from '@/lib/admin-helpers';
-import { ChannelConfig, VideoItem } from '@/lib/telegram-parser';
+import {
+  ChannelConfig,
+  PublicVideoItem,
+  VideoItem,
+  sanitizeVideoForPublic,
+} from '@/lib/telegram-parser';
+import MediaPoster from '../MediaPoster';
+import VideoPlayerModal from '../VideoPlayerModal';
 
 interface CatalogManagerSectionProps {
   channel: ChannelConfig;
@@ -67,6 +75,7 @@ export default function CatalogManagerSection({
   // Inline delete confirmation
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [previewVideo, setPreviewVideo] = useState<PublicVideoItem | null>(null);
 
   const categories = useMemo(() => {
     const set = new Set<string>(videos.map((v) => v.category).filter(Boolean));
@@ -354,11 +363,22 @@ export default function CatalogManagerSection({
               <tbody className="divide-y divide-white/8">
                 {filteredVideos.map((v) => (
                   <tr key={v.id} className="hover:bg-white/[0.02] transition-colors">
-                    <td className="py-3.5 px-4 max-w-[260px]">
-                      <p className="font-medium text-white truncate">{v.title}</p>
-                      <p className="text-[11px] text-zinc-500 truncate mt-0.5">
-                        {v.telegramMessageId ? `Post #${v.telegramMessageId}` : v.id}
-                      </p>
+                    <td className="py-3 px-4 max-w-[290px]">
+                      <div className="flex items-center gap-3">
+                        <div className="w-14 h-8 rounded overflow-hidden bg-[#08080A] border border-white/10 shrink-0">
+                          <MediaPoster
+                            src={v.thumbnailUrl}
+                            alt={v.title}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-medium text-white truncate">{v.title}</p>
+                          <p className="text-[11px] text-zinc-500 truncate mt-0.5">
+                            {v.telegramMessageId ? `Post #${v.telegramMessageId}` : v.id}
+                          </p>
+                        </div>
+                      </div>
                     </td>
                     <td className="py-3.5 px-4 text-zinc-300 whitespace-nowrap">{v.category}</td>
                     <td className="py-3.5 px-4 font-mono tabular-nums text-zinc-400 whitespace-nowrap">
@@ -395,6 +415,14 @@ export default function CatalogManagerSection({
                         </div>
                       ) : (
                         <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewVideo(sanitizeVideoForPublic(v))}
+                            aria-label={`Preview ${v.title}`}
+                            className="p-1.5 rounded text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => openEditModal(v)}
@@ -607,6 +635,14 @@ export default function CatalogManagerSection({
           </div>
         </div>
       )}
+
+      <VideoPlayerModal
+        video={previewVideo}
+        queue={filteredVideos.map(sanitizeVideoForPublic)}
+        onClose={() => setPreviewVideo(null)}
+        onSelectVideo={(next) => setPreviewVideo(next)}
+        onProgressUpdate={() => {}}
+      />
     </div>
   );
 }
