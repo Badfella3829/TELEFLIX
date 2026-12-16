@@ -54,33 +54,37 @@ export function checkRateLimit(
 export function verifySameOriginRequest(req: NextRequest): boolean {
   const origin = req.headers.get('origin');
   const referer = req.headers.get('referer');
-  const expectedHost = (
-    req.headers.get('x-forwarded-host') ||
-    req.headers.get('host') ||
-    ''
-  )
+  const forwardedHost = (req.headers.get('x-forwarded-host') || '')
     .split(',')[0]
     .trim()
     .toLowerCase();
+  const directHost = (req.headers.get('host') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const expectedHosts = [forwardedHost, directHost].filter(Boolean);
 
-  if (!expectedHost) return true;
+  if (expectedHosts.length === 0) return true;
 
-  if (origin) {
+  const matchesExpected = (candidateUrl: string): boolean => {
     try {
-      const originHost = new URL(origin).host.toLowerCase();
-      return originHost === expectedHost;
+      const parsed = new URL(candidateUrl);
+      const candidateHost = parsed.host.toLowerCase();
+      const candidateHostname = parsed.hostname.toLowerCase();
+      return expectedHosts.some(
+        (h) => h === candidateHost || (!h.includes(':') && h === candidateHostname)
+      );
     } catch {
       return false;
     }
+  };
+
+  if (origin) {
+    return matchesExpected(origin);
   }
 
   if (referer) {
-    try {
-      const refHost = new URL(referer).host.toLowerCase();
-      return refHost === expectedHost;
-    } catch {
-      return false;
-    }
+    return matchesExpected(referer);
   }
 
   // Non-browser direct API clients (e.g. curl/server calls) without Origin/Referer

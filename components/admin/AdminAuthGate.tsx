@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState } from 'react';
-import Link from 'next/link';
 import { ArrowLeft, Loader2, Lock, ShieldCheck, UserCheck } from 'lucide-react';
 
 export interface AuthStatusPayload {
@@ -111,14 +110,13 @@ export default function AdminAuthGate({
             Private
           </span>
         </div>
-        <Link
+        <a
           href="/"
-          prefetch={false}
           className="inline-flex items-center gap-1.5 text-xs sm:text-sm text-zinc-300 hover:text-white transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Public Storefront</span>
-        </Link>
+        </a>
       </header>
 
       <main className="flex-1 flex items-center justify-center p-4">

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Api, TelegramClient, helpers } from 'telegram';
 import { LogLevel, Logger } from 'telegram/extensions/Logger';
 import { StringSession } from 'telegram/sessions';
-import { readStorageJson } from './storage-dir';
+import { readStorageJson, readStorageJsonSync, writeStorageJsonSync } from './storage-dir';
 import {
   ChannelConfig,
   VideoItem,
@@ -36,7 +36,19 @@ interface CachedChunkEntry {
   fetchedAt: number;
 }
 
+const MTPROTO_STORE_FILENAME = 'teleflix-mtproto.json';
+
+interface StoredMtprotoCredentials {
+  apiId?: number;
+  apiHash?: string;
+  sessionString?: string;
+  botToken?: string;
+  mode?: 'user' | 'bot';
+  envBypass?: boolean;
+}
+
 const globalMtproto = globalThis as typeof globalThis & {
+  __teleflixMtprotoLoaded?: boolean;
   __teleflixMtprotoApiId?: number;
   __teleflixMtprotoApiHash?: string;
   __teleflixMtprotoSession?: string;
@@ -56,6 +68,43 @@ const globalMtproto = globalThis as typeof globalThis & {
   __teleflixMtprotoChunkCacheBytes?: number;
   __teleflixMtprotoWarmedVideos?: Map<string, number>;
 };
+
+function ensureMtprotoLoaded(): void {
+  if (globalMtproto.__teleflixMtprotoLoaded) return;
+  globalMtproto.__teleflixMtprotoLoaded = true;
+  const stored = readStorageJsonSync<StoredMtprotoCredentials>(MTPROTO_STORE_FILENAME);
+  if (stored) {
+    if (!globalMtproto.__teleflixMtprotoApiId && typeof stored.apiId === 'number' && stored.apiId > 0) {
+      globalMtproto.__teleflixMtprotoApiId = stored.apiId;
+    }
+    if (!globalMtproto.__teleflixMtprotoApiHash && typeof stored.apiHash === 'string' && stored.apiHash.trim()) {
+      globalMtproto.__teleflixMtprotoApiHash = stored.apiHash.trim();
+    }
+    if (!globalMtproto.__teleflixMtprotoSession && typeof stored.sessionString === 'string' && stored.sessionString.trim()) {
+      globalMtproto.__teleflixMtprotoSession = stored.sessionString.trim();
+    }
+    if (!globalMtproto.__teleflixMtprotoBotToken && typeof stored.botToken === 'string' && stored.botToken.trim()) {
+      globalMtproto.__teleflixMtprotoBotToken = stored.botToken.trim();
+    }
+    if (!globalMtproto.__teleflixMtprotoMode && (stored.mode === 'user' || stored.mode === 'bot')) {
+      globalMtproto.__teleflixMtprotoMode = stored.mode;
+    }
+    if (globalMtproto.__teleflixMtprotoEnvBypass === undefined && typeof stored.envBypass === 'boolean') {
+      globalMtproto.__teleflixMtprotoEnvBypass = stored.envBypass;
+    }
+  }
+}
+
+function persistMtprotoCredentials(): void {
+  writeStorageJsonSync(MTPROTO_STORE_FILENAME, {
+    ...(globalMtproto.__teleflixMtprotoApiId ? { apiId: globalMtproto.__teleflixMtprotoApiId } : {}),
+    ...(globalMtproto.__teleflixMtprotoApiHash ? { apiHash: globalMtproto.__teleflixMtprotoApiHash } : {}),
+    ...(globalMtproto.__teleflixMtprotoSession ? { sessionString: globalMtproto.__teleflixMtprotoSession } : {}),
+    ...(globalMtproto.__teleflixMtprotoBotToken ? { botToken: globalMtproto.__teleflixMtprotoBotToken } : {}),
+    ...(globalMtproto.__teleflixMtprotoMode ? { mode: globalMtproto.__teleflixMtprotoMode } : {}),
+    ...(globalMtproto.__teleflixMtprotoEnvBypass ? { envBypass: true } : {}),
+  });
+}
 
 const MSG_CACHE_TTL_MS = 20 * 60 * 1000;
 const CHUNK_CACHE_TTL_MS = 8 * 60 * 1000;
@@ -141,6 +190,7 @@ export function getMtprotoCredentials(): {
   botToken?: string;
   mode: 'user' | 'bot' | 'none';
 } {
+  ensureMtprotoLoaded();
   const envApiId = Number.parseInt(process.env.TELEGRAM_API_ID?.trim() || '', 10);
   const apiId =
     Number.isFinite(envApiId) && envApiId > 0
@@ -226,6 +276,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: s
 }
 
 export function clearMtprotoRuntime(): void {
+  ensureMtprotoLoaded();
   const existing = globalMtproto.__teleflixMtprotoClient;
   if (existing) {
     destroyClientSafely(existing).catch(() => {});
@@ -237,6 +288,7 @@ export function clearMtprotoRuntime(): void {
   globalMtproto.__teleflixMtprotoBotToken = undefined;
   globalMtproto.__teleflixMtprotoMode = undefined;
   globalMtproto.__teleflixMtprotoEnvBypass = true;
+  persistMtprotoCredentials();
   getMsgCache().clear();
   getChunkCache().clear();
   getInflightChunkMap().clear();
@@ -490,6 +542,7 @@ export async function completeMtprotoPhoneSignIn(params: {
   globalMtproto.__teleflixMtprotoMode = 'user';
   globalMtproto.__teleflixMtprotoClient = client;
   globalMtproto.__teleflixMtprotoClientKey = `${apiId}:user:${sessionString}`;
+  persistMtprotoCredentials();
   map.delete(params.authTokenId);
 
   return { ok: true, sessionString };
@@ -564,6 +617,7 @@ export async function connectMtprotoWithCredentials(params: {
   globalMtproto.__teleflixMtprotoMode = mode;
   globalMtproto.__teleflixMtprotoClient = client;
   globalMtproto.__teleflixMtprotoClientKey = `${apiId}:${mode}:${savedSession}`;
+  persistMtprotoCredentials();
 
   return { mode, sessionString: savedSession };
 }

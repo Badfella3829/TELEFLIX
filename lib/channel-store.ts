@@ -7,7 +7,7 @@ import {
   warmMtprotoVideosInBackground,
 } from './mtproto-client';
 import { redactSensitiveTokens } from './security';
-import { readStorageJson, writeStorageJson } from './storage-dir';
+import { readStorageJson, readStorageJsonSync, writeStorageJson, writeStorageJsonSync } from './storage-dir';
 import {
   ChannelConfig,
   PublicVideoItem,
@@ -95,22 +95,59 @@ export interface AdminPanelSettings {
 
 const CATALOG_FILENAME = 'teleflix-catalog.json';
 const SETTINGS_FILENAME = 'teleflix-settings.json';
+const RUNTIME_SECRETS_FILENAME = 'teleflix-runtime.json';
 
-// Keep runtime-entered bot tokens strictly in server memory (never written to disk, never sent to client)
+interface StoredRuntimeSecrets {
+  botToken?: string;
+  webhookSecret?: string;
+}
+
+// Keep runtime-entered bot tokens strictly in server memory + server-only .data storage (never sent to client)
 const globalRuntime = globalThis as typeof globalThis & {
   __teleflixBotToken?: string;
   __teleflixWebhookSecret?: string;
+  __teleflixRuntimeLoaded?: boolean;
   __teleflixCatalogCache?: CatalogStoreState;
   __teleflixSettingsCache?: AdminPanelSettings;
 };
 
+function ensureRuntimeSecretsLoaded(): void {
+  if (globalRuntime.__teleflixRuntimeLoaded) return;
+  globalRuntime.__teleflixRuntimeLoaded = true;
+  const stored = readStorageJsonSync<StoredRuntimeSecrets>(RUNTIME_SECRETS_FILENAME);
+  if (stored) {
+    if (!globalRuntime.__teleflixBotToken && typeof stored.botToken === 'string' && stored.botToken.trim()) {
+      globalRuntime.__teleflixBotToken = stored.botToken.trim();
+    }
+    if (
+      !globalRuntime.__teleflixWebhookSecret &&
+      typeof stored.webhookSecret === 'string' &&
+      stored.webhookSecret.trim()
+    ) {
+      globalRuntime.__teleflixWebhookSecret = stored.webhookSecret.trim();
+    }
+  }
+}
+
+function persistRuntimeSecrets(): void {
+  writeStorageJsonSync(RUNTIME_SECRETS_FILENAME, {
+    ...(globalRuntime.__teleflixBotToken ? { botToken: globalRuntime.__teleflixBotToken } : {}),
+    ...(globalRuntime.__teleflixWebhookSecret
+      ? { webhookSecret: globalRuntime.__teleflixWebhookSecret }
+      : {}),
+  });
+}
+
 export function setRuntimeBotToken(token?: string): void {
+  ensureRuntimeSecretsLoaded();
   if (token && token.trim()) {
     globalRuntime.__teleflixBotToken = token.trim();
+    persistRuntimeSecrets();
   }
 }
 
 export function getActiveBotToken(): string | undefined {
+  ensureRuntimeSecretsLoaded();
   const envToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (envToken) return envToken;
   return globalRuntime.__teleflixBotToken?.trim() || undefined;
@@ -129,12 +166,15 @@ export function getTelegramBotApiBase(): string {
 }
 
 export function setRuntimeWebhookSecret(secret?: string): void {
+  ensureRuntimeSecretsLoaded();
   if (secret && secret.trim()) {
     globalRuntime.__teleflixWebhookSecret = secret.trim();
+    persistRuntimeSecrets();
   }
 }
 
 export function getActiveWebhookSecret(): string | undefined {
+  ensureRuntimeSecretsLoaded();
   return process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || globalRuntime.__teleflixWebhookSecret?.trim() || undefined;
 }
 
@@ -682,9 +722,12 @@ export async function syncChannelFromTelegram(params: {
         }
       }
 
+      const existingHandleLower = existingStore.channel.channelHandle.toLowerCase();
+      const normalizedHandleLower = normalized.handle.toLowerCase();
+      const chatUsernameLower = chat.username ? `@${chat.username.toLowerCase()}` : '';
       const sameChannelExisting =
-        existingStore.channel.channelHandle === normalized.handle ||
-        existingStore.channel.channelHandle === (chat.username ? `@${chat.username}` : '')
+        existingHandleLower === normalizedHandleLower ||
+        (chatUsernameLower && existingHandleLower === chatUsernameLower)
           ? existingStore.videos
           : [];
 

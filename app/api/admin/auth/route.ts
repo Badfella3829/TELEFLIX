@@ -16,6 +16,8 @@ import {
 } from '@/lib/admin-auth';
 import { checkRateLimit, getClientIp, verifySameOriginRequest } from '@/lib/security';
 
+export const dynamic = 'force-dynamic';
+
 function isHttpsRequest(req: NextRequest): boolean {
   const proto = req.headers.get('x-forwarded-proto')?.split(',')[0].trim().toLowerCase();
   return proto === 'https' || req.nextUrl.protocol === 'https:';

@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { recordActivityLog } from '@/lib/activity-log';
 import { requireAdminRequest } from '@/lib/admin-auth';
 import {
+  getActiveWebhookSecret,
   getAdminPanelSettings,
   getSeedCatalog,
   hasActiveBotToken,
@@ -10,6 +11,7 @@ import {
   toPublicCatalogResponse,
   writeCatalogStore,
 } from '@/lib/channel-store';
+
 import { getMtprotoStatus, warmMtprotoVideosInBackground } from '@/lib/mtproto-client';
 import { verifySameOriginRequest } from '@/lib/security';
 import {
@@ -17,6 +19,8 @@ import {
   isValidSafeMediaUrl,
   parseTelegramCaption,
 } from '@/lib/telegram-parser';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   try {
@@ -63,20 +67,24 @@ export async function GET(req: NextRequest) {
     }
 
     if (isAdminRequest) {
-      return NextResponse.json({
-        ...store,
-        hasBotToken: hasActiveBotToken(),
-        mtproto,
-        settings,
-        envFlags: {
-          apiId: Boolean(process.env.TELEGRAM_API_ID?.trim()),
-          apiHash: Boolean(process.env.TELEGRAM_API_HASH?.trim()),
-          botToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
-          sessionString: Boolean(process.env.TELEGRAM_SESSION?.trim()),
-          webhookSecret: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET?.trim()),
-          customBotApiUrl: Boolean(process.env.TELEGRAM_BOT_API_URL?.trim()),
+      return NextResponse.json(
+        {
+          ...store,
+          hasBotToken: hasActiveBotToken(),
+          hasWebhookSecret: Boolean(getActiveWebhookSecret()),
+          mtproto,
+          settings,
+          envFlags: {
+            apiId: Boolean(process.env.TELEGRAM_API_ID?.trim()),
+            apiHash: Boolean(process.env.TELEGRAM_API_HASH?.trim()),
+            botToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+            sessionString: Boolean(process.env.TELEGRAM_SESSION?.trim()),
+            webhookSecret: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET?.trim()),
+            customBotApiUrl: Boolean(process.env.TELEGRAM_BOT_API_URL?.trim()),
+          },
         },
-      });
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
     }
 
     if (!settings.publicCatalogEnabled) {

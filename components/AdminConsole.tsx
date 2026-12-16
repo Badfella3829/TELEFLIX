@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
 import {
   Activity,
   ArrowLeft,
@@ -70,10 +69,13 @@ interface AdminCatalogPayload {
   channel: ChannelConfig;
   videos: VideoItem[];
   hasBotToken: boolean;
+  hasWebhookSecret?: boolean;
   mtproto: MtprotoClientStatus;
   settings?: AdminPanelSettings;
   envFlags?: EnvFlagsStatus;
 }
+
+const ADMIN_TOKEN_SESSION_KEY = 'teleflix_admin_session_token_v1';
 
 const DEFAULT_SETTINGS: AdminPanelSettings = {
   autoSyncInterval: 'manual',
@@ -98,7 +100,7 @@ const NAV_ITEMS: Array<{
 ];
 
 export default function AdminConsole() {
-  // Keep admin token strictly in React memory (never persisted to localStorage/sessionStorage)
+  // Admin bearer token kept in React state and synced to sessionStorage for cross-route / iframe continuity
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatusPayload | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
@@ -166,6 +168,11 @@ export default function AdminConsole() {
 
   const handleSessionExpired = useCallback((status: number): boolean => {
     if (status === 401) {
+      try {
+        sessionStorage.removeItem(ADMIN_TOKEN_SESSION_KEY);
+      } catch {
+        // ignore
+      }
       setAdminToken(null);
       setCatalog(null);
       setAuthError('Admin session expired. Sign in again.');
@@ -260,6 +267,11 @@ export default function AdminConsole() {
           role === 'admin' ? fetchOperators(token) : Promise.resolve(),
         ]);
         if (res.status === 401) {
+          try {
+            sessionStorage.removeItem(ADMIN_TOKEN_SESSION_KEY);
+          } catch {
+            // ignore
+          }
           setAdminToken(null);
           setCatalog(null);
           setAuthError('Session expired. Please sign in again.');
@@ -270,6 +282,13 @@ export default function AdminConsole() {
           setCatalog(data);
           if (data.settings) setSettings(data.settings);
           if (data.channel.syncMode !== 'demo' && data.channel.channelHandle) {
+            if (
+              data.channel.syncMode === 'public' ||
+              data.channel.syncMode === 'mtproto' ||
+              data.channel.syncMode === 'bot'
+            ) {
+              setChannelSyncTab(data.channel.syncMode);
+            }
             setMtprotoChannelInput((prev) => prev || data.channel.channelHandle);
             if (data.channel.syncMode === 'public') {
               setPublicChannelInput((prev) => prev || data.channel.channelHandle);
@@ -295,17 +314,37 @@ export default function AdminConsole() {
     let active = true;
     (async () => {
       try {
-        const res = await fetch('/api/admin/auth');
+        let savedToken: string | null = null;
+        try {
+          savedToken = sessionStorage.getItem(ADMIN_TOKEN_SESSION_KEY);
+        } catch {
+          // ignore
+        }
+        const res = await fetch('/api/admin/auth', {
+          cache: 'no-store',
+          headers: savedToken ? { Authorization: `Bearer ${savedToken}` } : undefined,
+        });
         const data = (await res.json()) as AuthStatusPayload;
         if (!active) return;
         setAuthStatus(data);
         if (data.authenticated && data.token) {
+          try {
+            sessionStorage.setItem(ADMIN_TOKEN_SESSION_KEY, data.token);
+          } catch {
+            // ignore
+          }
           setAdminToken(data.token);
           setSessionIdentity({
             role: data.role || 'admin',
             label: data.label || 'Primary Admin',
           });
           await loadWorkspaceRef.current(data.token, data.role || 'admin');
+        } else if (savedToken) {
+          try {
+            sessionStorage.removeItem(ADMIN_TOKEN_SESSION_KEY);
+          } catch {
+            // ignore
+          }
         }
       } catch {
         if (active) setAuthError('Unable to check admin status.');
@@ -324,6 +363,11 @@ export default function AdminConsole() {
     role: 'admin' | 'editor';
     label: string;
   }) => {
+    try {
+      sessionStorage.setItem(ADMIN_TOKEN_SESSION_KEY, payload.token);
+    } catch {
+      // ignore
+    }
     setAdminToken(payload.token);
     setAuthError(null);
     setSessionIdentity({ role: payload.role, label: payload.label });
@@ -338,6 +382,11 @@ export default function AdminConsole() {
   };
 
   const handleSignOut = () => {
+    try {
+      sessionStorage.removeItem(ADMIN_TOKEN_SESSION_KEY);
+    } catch {
+      // ignore
+    }
     setAdminToken(null);
     setCatalog(null);
     setErrorMsg(null);
@@ -751,6 +800,15 @@ export default function AdminConsole() {
         return;
       }
       setSuccessMsg(data.message || 'Live Telegram webhook registered.');
+      setCatalog((prev) =>
+        prev
+          ? {
+              ...prev,
+              hasBotToken: true,
+              hasWebhookSecret: true,
+            }
+          : prev
+      );
       await Promise.all([fetchWebhookStatus(), fetchLogs()]);
     } catch {
       setErrorMsg('Network error registering webhook.');
@@ -1017,15 +1075,14 @@ export default function AdminConsole() {
             <span className="hidden md:inline text-xs text-zinc-400">
               {sessionIdentity.label}
             </span>
-            <Link
+            <a
               href="/"
-              prefetch={false}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/8 hover:bg-white/15 text-xs font-medium text-zinc-200 hover:text-white transition-colors whitespace-nowrap"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Public Storefront</span>
               <span className="sm:hidden">Site</span>
-            </Link>
+            </a>
             <button
               type="button"
               onClick={handleSignOut}
@@ -1535,15 +1592,28 @@ export default function AdminConsole() {
                 </div>
 
                 {mtprotoStatus.connected && (
-                  <button
-                    type="button"
-                    onClick={handleMtprotoDisconnect}
-                    disabled={isLoading}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/8 hover:bg-white/15 text-xs text-zinc-300 hover:text-white cursor-pointer"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Disconnect Session</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChannelSyncTab('mtproto');
+                        switchSection('channel');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#E50914] hover:bg-[#F6121D] text-xs font-semibold text-white cursor-pointer"
+                    >
+                      <Radio className="w-3.5 h-3.5" />
+                      <span>Connect &amp; Sync Channel</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleMtprotoDisconnect}
+                      disabled={isLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/8 hover:bg-white/15 text-xs text-zinc-300 hover:text-white cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Disconnect Session</span>
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -1808,16 +1878,40 @@ export default function AdminConsole() {
               {/* Server Secrets Matrix */}
               <div className="pt-4 border-t border-white/10 space-y-3">
                 <h3 className="font-display text-sm font-semibold text-white">
-                  Server Environment Secrets Status
+                  Telegram Credentials &amp; Secrets Status
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
                   {[
-                    { key: 'TELEGRAM_API_ID', active: envFlags?.apiId ?? mtprotoStatus.hasApiCredentials },
-                    { key: 'TELEGRAM_API_HASH', active: envFlags?.apiHash ?? mtprotoStatus.hasApiCredentials },
-                    { key: 'TELEGRAM_BOT_TOKEN', active: envFlags?.botToken ?? hasBotToken },
-                    { key: 'TELEGRAM_SESSION', active: envFlags?.sessionString ?? mtprotoStatus.connected },
-                    { key: 'TELEGRAM_WEBHOOK_SECRET', active: envFlags?.webhookSecret ?? false },
-                    { key: 'TELEGRAM_BOT_API_URL', active: envFlags?.customBotApiUrl ?? false },
+                    {
+                      key: 'TELEGRAM_API_ID',
+                      active: Boolean(envFlags?.apiId || mtprotoStatus.hasApiCredentials),
+                      label: envFlags?.apiId ? 'Env Secret' : mtprotoStatus.hasApiCredentials ? 'Saved' : 'Not set',
+                    },
+                    {
+                      key: 'TELEGRAM_API_HASH',
+                      active: Boolean(envFlags?.apiHash || mtprotoStatus.hasApiCredentials),
+                      label: envFlags?.apiHash ? 'Env Secret' : mtprotoStatus.hasApiCredentials ? 'Saved' : 'Not set',
+                    },
+                    {
+                      key: 'TELEGRAM_BOT_TOKEN',
+                      active: Boolean(envFlags?.botToken || hasBotToken),
+                      label: envFlags?.botToken ? 'Env Secret' : hasBotToken ? 'Saved' : 'Not set',
+                    },
+                    {
+                      key: 'TELEGRAM_SESSION',
+                      active: Boolean(envFlags?.sessionString || mtprotoStatus.connected),
+                      label: envFlags?.sessionString ? 'Env Secret' : mtprotoStatus.connected ? 'Saved' : 'Not set',
+                    },
+                    {
+                      key: 'TELEGRAM_WEBHOOK_SECRET',
+                      active: Boolean(envFlags?.webhookSecret || catalog.hasWebhookSecret),
+                      label: envFlags?.webhookSecret ? 'Env Secret' : catalog.hasWebhookSecret ? 'Saved' : 'Not set',
+                    },
+                    {
+                      key: 'TELEGRAM_BOT_API_URL',
+                      active: Boolean(envFlags?.customBotApiUrl),
+                      label: envFlags?.customBotApiUrl ? 'Env Secret' : 'Default',
+                    },
                   ].map((item) => (
                     <div
                       key={item.key}
@@ -1831,7 +1925,7 @@ export default function AdminConsole() {
                           item.active ? 'text-emerald-400' : 'text-zinc-500'
                         }`}
                       >
-                        {item.active ? 'Configured' : 'Not set'}
+                        {item.label}
                       </span>
                     </div>
                   ))}

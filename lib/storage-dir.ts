@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -63,6 +64,32 @@ export async function getWritableDataDir(): Promise<string> {
   return TMP_DATA_DIR;
 }
 
+function getWritableDataDirSync(): string {
+  if (globalStorage.__teleflixWritableDir) {
+    return globalStorage.__teleflixWritableDir;
+  }
+
+  for (const candidate of [PROJECT_DATA_DIR, TMP_DATA_DIR]) {
+    try {
+      fsSync.mkdirSync(candidate, { recursive: true });
+      const probe = resolveConfinedPath(candidate, '.write-probe');
+      fsSync.writeFileSync(probe, 'ok', 'utf8');
+      try {
+        fsSync.unlinkSync(probe);
+      } catch {
+        // ignore
+      }
+      globalStorage.__teleflixWritableDir = candidate;
+      return candidate;
+    } catch {
+      // Continue trying fallback candidate
+    }
+  }
+
+  globalStorage.__teleflixWritableDir = TMP_DATA_DIR;
+  return TMP_DATA_DIR;
+}
+
 export async function readStorageJson<T>(fileName: string): Promise<T | null> {
   const mem = getMemoryStore().get(fileName);
   const candidates = Array.from(
@@ -73,18 +100,82 @@ export async function readStorageJson<T>(fileName: string): Promise<T | null> {
     ])
   );
 
+  let newestTarget: string | null = null;
+  let newestMtime = -1;
+
   for (const dir of candidates) {
     try {
       const target = resolveConfinedPath(dir, fileName);
       const stat = await fs.stat(target);
-      if (mem && mem.mtimeMs === stat.mtimeMs && mem.mtimeMs > 0) {
-        return JSON.parse(mem.raw) as T;
+      if (stat.mtimeMs > newestMtime) {
+        newestMtime = stat.mtimeMs;
+        newestTarget = target;
       }
-      const raw = await fs.readFile(target, 'utf8');
-      getMemoryStore().set(fileName, { raw, mtimeMs: stat.mtimeMs });
-      return JSON.parse(raw) as T;
     } catch {
       // try next location
+    }
+  }
+
+  if (newestTarget) {
+    try {
+      if (mem && mem.mtimeMs === newestMtime && mem.mtimeMs > 0) {
+        return JSON.parse(mem.raw) as T;
+      }
+      const raw = await fs.readFile(newestTarget, 'utf8');
+      getMemoryStore().set(fileName, { raw, mtimeMs: newestMtime });
+      return JSON.parse(raw) as T;
+    } catch {
+      // fallback to memory store
+    }
+  }
+
+  if (mem) {
+    try {
+      return JSON.parse(mem.raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export function readStorageJsonSync<T>(fileName: string): T | null {
+  const mem = getMemoryStore().get(fileName);
+  const candidates = Array.from(
+    new Set([
+      globalStorage.__teleflixWritableDir || PROJECT_DATA_DIR,
+      TMP_DATA_DIR,
+      PROJECT_DATA_DIR,
+    ])
+  );
+
+  let newestTarget: string | null = null;
+  let newestMtime = -1;
+
+  for (const dir of candidates) {
+    try {
+      const target = resolveConfinedPath(dir, fileName);
+      const stat = fsSync.statSync(target);
+      if (stat.mtimeMs > newestMtime) {
+        newestMtime = stat.mtimeMs;
+        newestTarget = target;
+      }
+    } catch {
+      // try next location
+    }
+  }
+
+  if (newestTarget) {
+    try {
+      if (mem && mem.mtimeMs === newestMtime && mem.mtimeMs > 0) {
+        return JSON.parse(mem.raw) as T;
+      }
+      const raw = fsSync.readFileSync(newestTarget, 'utf8');
+      getMemoryStore().set(fileName, { raw, mtimeMs: newestMtime });
+      return JSON.parse(raw) as T;
+    } catch {
+      // fallback to memory store
     }
   }
 
@@ -148,4 +239,27 @@ export async function writeStorageJson(
   if (lastError) {
     getMemoryStore().set(fileName, { raw: serialized, mtimeMs: 0 });
   }
+}
+
+export function writeStorageJsonSync(fileName: string, data: unknown): void {
+  const serialized = JSON.stringify(data, null, 2);
+  const dirs = Array.from(new Set([getWritableDataDirSync(), TMP_DATA_DIR]));
+
+  for (const dir of dirs) {
+    try {
+      fsSync.mkdirSync(dir, { recursive: true });
+      const target = resolveConfinedPath(dir, fileName);
+      fsSync.writeFileSync(target, serialized, 'utf8');
+      const stat = fsSync.statSync(target);
+      globalStorage.__teleflixWritableDir = dir;
+      getMemoryStore().set(fileName, { raw: serialized, mtimeMs: stat.mtimeMs || Date.now() });
+      return;
+    } catch (err) {
+      if (!isReadOnlyFsError(err)) {
+        break;
+      }
+    }
+  }
+
+  getMemoryStore().set(fileName, { raw: serialized, mtimeMs: 0 });
 }

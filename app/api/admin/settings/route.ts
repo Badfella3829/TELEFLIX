@@ -8,6 +8,8 @@ import {
 } from '@/lib/channel-store';
 import { verifySameOriginRequest } from '@/lib/security';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(req: NextRequest) {
   const auth = await requireAdminRequest(req);
   if (!auth.ok) {
