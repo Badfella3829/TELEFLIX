@@ -53,10 +53,49 @@ function sanitizeMyList(raw: unknown): string[] {
 }
 
 export default function TeleFlixApp({ initialVideos }: TeleFlixAppProps) {
-  const [videos] = useState<PublicVideoItem[]>(initialVideos);
+  const [videos, setVideos] = useState<PublicVideoItem[]>(initialVideos);
   const [activeNav, setActiveNav] = useState<NavFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [scrolled, setScrolled] = useState(false);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      setVideos(initialVideos);
+    });
+  }, [initialVideos]);
+
+  useEffect(() => {
+    let active = true;
+    const syncCatalog = async () => {
+      try {
+        const res = await fetch('/api/catalog', { cache: 'no-store' });
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as { videos?: PublicVideoItem[] };
+        if (active && Array.isArray(data.videos)) {
+          setVideos(data.videos);
+        }
+      } catch {
+        // Keep current catalog if transient network failure occurs
+      }
+    };
+
+    void syncCatalog();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void syncCatalog();
+      }
+    };
+    const onFocus = () => {
+      void syncCatalog();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
 
   const [playingVideo, setPlayingVideo] = useState<PublicVideoItem | null>(null);
   const [detailsVideo, setDetailsVideo] = useState<PublicVideoItem | null>(null);

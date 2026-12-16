@@ -1,3 +1,4 @@
+import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminRequest } from '@/lib/admin-auth';
 import { syncChannelFromTelegram } from '@/lib/channel-store';
@@ -38,6 +39,12 @@ export async function POST(req: NextRequest) {
 
     if (!result.ok) {
       return NextResponse.json({ error: result.error }, { status: result.status });
+    }
+
+    try {
+      revalidatePath('/');
+    } catch {
+      // Ignore
     }
 
     return NextResponse.json({

@@ -298,13 +298,14 @@ export function getSeedCatalog(): CatalogStoreState {
 }
 
 export async function readCatalogStore(options?: { skipAutoSync?: boolean }): Promise<CatalogStoreState> {
-  let current: CatalogStoreState | null = globalRuntime.__teleflixCatalogCache || null;
-  if (!current) {
-    const parsed = await readStorageJson<CatalogStoreState>(CATALOG_FILENAME);
-    if (parsed && parsed.channel && Array.isArray(parsed.videos)) {
-      current = parsed;
-      globalRuntime.__teleflixCatalogCache = current;
-    }
+  const parsed = await readStorageJson<CatalogStoreState>(CATALOG_FILENAME);
+  let current: CatalogStoreState | null =
+    parsed && parsed.channel && Array.isArray(parsed.videos)
+      ? parsed
+      : globalRuntime.__teleflixCatalogCache || null;
+
+  if (current) {
+    globalRuntime.__teleflixCatalogCache = current;
   }
 
   if (!current) {
@@ -387,20 +388,18 @@ export async function deleteCatalogVideo(videoId: string): Promise<CatalogStoreS
 }
 
 export async function getAdminPanelSettings(): Promise<AdminPanelSettings> {
-  if (globalRuntime.__teleflixSettingsCache) {
-    return globalRuntime.__teleflixSettingsCache;
-  }
   const stored = await readStorageJson<Partial<AdminPanelSettings>>(SETTINGS_FILENAME);
+  const source = stored || globalRuntime.__teleflixSettingsCache;
   const resolved: AdminPanelSettings = {
     autoSyncInterval:
-      stored?.autoSyncInterval === '15m' ||
-      stored?.autoSyncInterval === '1h' ||
-      stored?.autoSyncInterval === '6h'
-        ? stored.autoSyncInterval
+      source?.autoSyncInterval === '15m' ||
+      source?.autoSyncInterval === '1h' ||
+      source?.autoSyncInterval === '6h'
+        ? source.autoSyncInterval
         : 'manual',
-    publicCatalogEnabled: stored?.publicCatalogEnabled !== false,
-    autoWarmStreams: stored?.autoWarmStreams !== false,
-    updatedAt: typeof stored?.updatedAt === 'string' ? stored.updatedAt : new Date().toISOString(),
+    publicCatalogEnabled: source?.publicCatalogEnabled !== false,
+    autoWarmStreams: source?.autoWarmStreams !== false,
+    updatedAt: typeof source?.updatedAt === 'string' ? source.updatedAt : new Date().toISOString(),
   };
   globalRuntime.__teleflixSettingsCache = resolved;
   return resolved;
@@ -720,8 +719,21 @@ export async function syncChannelFromTelegram(params: {
         }
       }
 
+      if (mergedVideos.length === 0 && getMtprotoStatus().connected) {
+        try {
+          const mtFallback = await syncChannelViaMtproto(
+            chat.username ? `@${chat.username}` : normalized.handle
+          );
+          if (mtFallback.videos.length > 0) {
+            mergedVideos.push(...mtFallback.videos);
+          }
+        } catch {
+          // Ignore MTProto fallback error
+        }
+      }
+
       if (mergedVideos.length === 0) {
-        syncNote = `Connected to "${channelTitle}"! Upload a video in your Telegram channel (or enable the live webhook) and it will appear automatically.`;
+        syncNote = `Connected to "${channelTitle}". Bot API only captures posts sent after connecting — register the live Webhook, switch to 2GB+ MTProto Sync for past videos, or add titles in Movies & Series Management.`;
       } else {
         syncNote = `Synced ${mergedVideos.length} video${mergedVideos.length === 1 ? '' : 's'} from "${channelTitle}".`;
       }

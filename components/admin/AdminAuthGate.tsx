@@ -113,6 +113,7 @@ export default function AdminAuthGate({
         </div>
         <Link
           href="/"
+          prefetch={false}
           className="inline-flex items-center gap-1.5 text-xs sm:text-sm text-zinc-300 hover:text-white transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />

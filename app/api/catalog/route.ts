@@ -1,3 +1,4 @@
+import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { recordActivityLog } from '@/lib/activity-log';
 import { requireAdminRequest } from '@/lib/admin-auth';
@@ -32,6 +33,11 @@ export async function GET(req: NextRequest) {
     if (mode === 'demo') {
       const seed = getSeedCatalog();
       await writeCatalogStore(seed);
+      try {
+        revalidatePath('/');
+      } catch {
+        // Ignore if outside request revalidation context
+      }
       void recordActivityLog({
         category: 'catalog',
         status: 'ok',
@@ -74,10 +80,15 @@ export async function GET(req: NextRequest) {
     }
 
     if (!settings.publicCatalogEnabled) {
-      return NextResponse.json({ videos: [] });
+      return NextResponse.json(
+        { videos: [] },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
     }
 
-    return NextResponse.json(toPublicCatalogResponse(store));
+    return NextResponse.json(toPublicCatalogResponse(store), {
+      headers: { 'Cache-Control': 'no-store, max-age=0' },
+    });
   } catch (error) {
     console.error('Failed to read catalog:', error);
     return NextResponse.json(
@@ -164,6 +175,11 @@ export async function POST(req: NextRequest) {
     };
 
     await writeCatalogStore(updated);
+    try {
+      revalidatePath('/');
+    } catch {
+      // Ignore if outside request revalidation context
+    }
     void recordActivityLog({
       category: 'catalog',
       status: 'ok',

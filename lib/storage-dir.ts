@@ -5,14 +5,19 @@ import path from 'node:path';
 const PROJECT_DATA_DIR = path.resolve(process.cwd(), '.data');
 const TMP_DATA_DIR = path.resolve(os.tmpdir(), 'teleflix-data');
 
+interface CachedMemoryEntry {
+  raw: string;
+  mtimeMs: number;
+}
+
 const globalStorage = globalThis as typeof globalThis & {
   __teleflixWritableDir?: string;
-  __teleflixMemoryFiles?: Map<string, string>;
+  __teleflixMemoryFiles?: Map<string, CachedMemoryEntry>;
 };
 
-function getMemoryStore(): Map<string, string> {
+function getMemoryStore(): Map<string, CachedMemoryEntry> {
   if (!globalStorage.__teleflixMemoryFiles) {
-    globalStorage.__teleflixMemoryFiles = new Map<string, string>();
+    globalStorage.__teleflixMemoryFiles = new Map<string, CachedMemoryEntry>();
   }
   return globalStorage.__teleflixMemoryFiles;
 }
@@ -60,14 +65,6 @@ export async function getWritableDataDir(): Promise<string> {
 
 export async function readStorageJson<T>(fileName: string): Promise<T | null> {
   const mem = getMemoryStore().get(fileName);
-  if (mem) {
-    try {
-      return JSON.parse(mem) as T;
-    } catch {
-      // fall through to disk
-    }
-  }
-
   const candidates = Array.from(
     new Set([
       globalStorage.__teleflixWritableDir || PROJECT_DATA_DIR,
@@ -79,11 +76,23 @@ export async function readStorageJson<T>(fileName: string): Promise<T | null> {
   for (const dir of candidates) {
     try {
       const target = resolveConfinedPath(dir, fileName);
+      const stat = await fs.stat(target);
+      if (mem && mem.mtimeMs === stat.mtimeMs && mem.mtimeMs > 0) {
+        return JSON.parse(mem.raw) as T;
+      }
       const raw = await fs.readFile(target, 'utf8');
-      getMemoryStore().set(fileName, raw);
+      getMemoryStore().set(fileName, { raw, mtimeMs: stat.mtimeMs });
       return JSON.parse(raw) as T;
     } catch {
       // try next location
+    }
+  }
+
+  if (mem) {
+    try {
+      return JSON.parse(mem.raw) as T;
+    } catch {
+      return null;
     }
   }
 
@@ -114,8 +123,9 @@ export async function writeStorageJson(
         encoding: 'utf8',
         ...(options?.exclusive ? { flag: 'wx' } : {}),
       });
+      const stat = await fs.stat(target).catch(() => null);
       globalStorage.__teleflixWritableDir = dir;
-      getMemoryStore().set(fileName, serialized);
+      getMemoryStore().set(fileName, { raw: serialized, mtimeMs: stat?.mtimeMs || Date.now() });
       return;
     } catch (err) {
       const code = (err as { code?: string })?.code;
@@ -131,11 +141,11 @@ export async function writeStorageJson(
 
   // Always preserve in-memory state if container filesystem is completely read-only
   if (isReadOnlyFsError(lastError)) {
-    getMemoryStore().set(fileName, serialized);
+    getMemoryStore().set(fileName, { raw: serialized, mtimeMs: 0 });
     return;
   }
 
   if (lastError) {
-    getMemoryStore().set(fileName, serialized);
+    getMemoryStore().set(fileName, { raw: serialized, mtimeMs: 0 });
   }
 }

@@ -1,3 +1,4 @@
+import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { recordActivityLog } from '@/lib/activity-log';
 import { requireAdminRequest } from '@/lib/admin-auth';
@@ -34,6 +35,11 @@ export async function PATCH(req: NextRequest) {
     };
 
     const settings = await updateAdminPanelSettings(body);
+    try {
+      revalidatePath('/');
+    } catch {
+      // Ignore
+    }
     void recordActivityLog({
       category: 'sync',
       status: 'ok',

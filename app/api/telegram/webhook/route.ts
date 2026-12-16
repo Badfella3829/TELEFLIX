@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { recordActivityLog } from '@/lib/activity-log';
 import {
@@ -73,6 +74,11 @@ export async function POST(req: NextRequest) {
     };
 
     await writeCatalogStore(updatedStore);
+    try {
+      revalidatePath('/');
+    } catch {
+      // Ignore
+    }
     void recordActivityLog({
       category: 'webhook',
       status: 'ok',

@@ -1,3 +1,4 @@
+import { revalidatePath } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminRequest } from '@/lib/admin-auth';
 import { validateCatalogPatch } from '@/lib/admin-helpers';
@@ -37,6 +38,11 @@ export async function PATCH(
     if (!updated) {
       return NextResponse.json({ error: 'Title not found in catalog.' }, { status: 404 });
     }
+    try {
+      revalidatePath('/');
+    } catch {
+      // Ignore
+    }
 
     return NextResponse.json({
       ok: true,
@@ -75,6 +81,11 @@ export async function DELETE(
     const updated = await deleteCatalogVideo(id);
     if (!updated) {
       return NextResponse.json({ error: 'Title not found in catalog.' }, { status: 404 });
+    }
+    try {
+      revalidatePath('/');
+    } catch {
+      // Ignore
     }
 
     return NextResponse.json({
