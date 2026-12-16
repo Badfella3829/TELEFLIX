@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { recordActivityLog } from '@/lib/activity-log';
 import {
+  ADMIN_SESSION_COOKIE_NAME,
   changeClaimedAdminPassword,
   claimInitialAdminPassword,
   createAdminOperator,
@@ -15,16 +16,51 @@ import {
 } from '@/lib/admin-auth';
 import { checkRateLimit, getClientIp, verifySameOriginRequest } from '@/lib/security';
 
+function isHttpsRequest(req: NextRequest): boolean {
+  const proto = req.headers.get('x-forwarded-proto')?.split(',')[0].trim().toLowerCase();
+  return proto === 'https' || req.nextUrl.protocol === 'https:';
+}
+
+function attachSessionCookie(res: NextResponse, req: NextRequest, token: string): NextResponse {
+  const isHttps = isHttpsRequest(req);
+  res.cookies.set(ADMIN_SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    path: '/',
+    maxAge: 12 * 60 * 60,
+    sameSite: isHttps ? 'none' : 'lax',
+    secure: isHttps,
+  });
+  return res;
+}
+
+function clearSessionCookie(res: NextResponse, req: NextRequest): NextResponse {
+  const isHttps = isHttpsRequest(req);
+  res.cookies.set(ADMIN_SESSION_COOKIE_NAME, '', {
+    httpOnly: true,
+    path: '/',
+    maxAge: 0,
+    sameSite: isHttps ? 'none' : 'lax',
+    secure: isHttps,
+  });
+  return res;
+}
+
 export async function GET(req: NextRequest) {
   const status = await getAdminAuthStatus();
   const token = extractBearerToken(req);
-  const check = verifyAdminToken(token);
+  const check = await verifyAdminToken(token);
+  const freshToken =
+    check.valid && token
+      ? token
+      : null;
+
   return NextResponse.json({
     authenticated: check.valid,
     configured: status.configured,
     source: status.source,
     role: check.valid ? check.role || 'admin' : null,
     label: check.valid ? check.label || 'Primary Admin' : null,
+    ...(freshToken ? { token: freshToken } : {}),
   });
 }
 
@@ -39,6 +75,7 @@ export async function POST(req: NextRequest) {
       action?:
         | 'claim'
         | 'login'
+        | 'logout'
         | 'changePassword'
         | 'listUsers'
         | 'createUser'
@@ -51,6 +88,10 @@ export async function POST(req: NextRequest) {
       role?: 'admin' | 'editor';
       userId?: string;
     };
+
+    if (body.action === 'logout') {
+      return clearSessionCookie(NextResponse.json({ ok: true }), req);
+    }
 
     if (body.action === 'claim' || body.action === 'login') {
       const rl = checkRateLimit(`admin-auth:${clientIp}`, 15, 5 * 60 * 1000);
@@ -67,7 +108,7 @@ export async function POST(req: NextRequest) {
       if (!res.ok) {
         return NextResponse.json({ error: res.error }, { status: res.status });
       }
-      const token = issueAdminToken({ role: 'admin', label: 'Primary Admin' });
+      const token = await issueAdminToken({ role: 'admin', label: 'Primary Admin' });
       const status = await getAdminAuthStatus();
       await recordActivityLog({
         category: 'auth',
@@ -76,14 +117,18 @@ export async function POST(req: NextRequest) {
         detail: 'Primary administrator password configured.',
         httpStatus: 200,
       });
-      return NextResponse.json({
-        ok: true,
-        token,
-        configured: status.configured,
-        source: status.source,
-        role: 'admin',
-        label: 'Primary Admin',
-      });
+      return attachSessionCookie(
+        NextResponse.json({
+          ok: true,
+          token,
+          configured: status.configured,
+          source: status.source,
+          role: 'admin',
+          label: 'Primary Admin',
+        }),
+        req,
+        token
+      );
     }
 
     if (body.action === 'login') {
@@ -103,7 +148,7 @@ export async function POST(req: NextRequest) {
           { status: 401 }
         );
       }
-      const token = issueAdminToken({ role: result.role, label: result.label });
+      const token = await issueAdminToken({ role: result.role, label: result.label });
       const status = await getAdminAuthStatus();
       await recordActivityLog({
         category: 'auth',
@@ -112,18 +157,22 @@ export async function POST(req: NextRequest) {
         detail: `${result.label} (${result.role}) unlocked the admin console.`,
         httpStatus: 200,
       });
-      return NextResponse.json({
-        ok: true,
-        token,
-        configured: status.configured,
-        source: status.source,
-        role: result.role,
-        label: result.label,
-      });
+      return attachSessionCookie(
+        NextResponse.json({
+          ok: true,
+          token,
+          configured: status.configured,
+          source: status.source,
+          role: result.role,
+          label: result.label,
+        }),
+        req,
+        token
+      );
     }
 
     // Authenticated administrative actions
-    const auth = requireAdminRequest(req);
+    const auth = await requireAdminRequest(req);
     if (!auth.ok) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }

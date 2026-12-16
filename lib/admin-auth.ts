@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { NextRequest } from 'next/server';
+import type { NextRequest } from 'next/server';
 import { readStorageJson, writeStorageJson } from './storage-dir';
 
 const ADMIN_AUTH_FILE = 'teleflix-admin.json';
@@ -31,17 +31,59 @@ export interface PublicOperatorSummary {
   lastLoginAt?: string;
 }
 
+const ADMIN_SESSION_KEY_FILE = 'teleflix-session-secret.json';
+export const ADMIN_SESSION_COOKIE_NAME = 'teleflix_admin_session';
+
 const globalAdmin = globalThis as typeof globalThis & {
   __teleflixAdminSigningSecret?: string;
 };
 
-function getSigningSecret(): string {
+async function getSigningSecret(): Promise<string> {
   const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) return envSecret;
-  if (!globalAdmin.__teleflixAdminSigningSecret) {
-    globalAdmin.__teleflixAdminSigningSecret = crypto.randomBytes(32).toString('hex');
+
+  // Derive a deterministic signing key from server-side Secrets so multiple Cloud Run
+  // containers or Next.js route workers verify tokens identically without extra env setup.
+  const envSeed = [
+    process.env.ADMIN_PASSCODE?.trim() || '',
+    process.env.TELEGRAM_BOT_TOKEN?.trim() || '',
+    process.env.TELEGRAM_API_HASH?.trim() || '',
+    process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || '',
+    process.env.TELEGRAM_SESSION?.trim() || '',
+  ]
+    .filter(Boolean)
+    .join('|');
+
+  if (envSeed) {
+    return crypto
+      .createHmac('sha256', 'teleflix-admin-session-v1')
+      .update(envSeed)
+      .digest('hex');
   }
-  return globalAdmin.__teleflixAdminSigningSecret;
+
+  // In claimed-password mode without env vars, bind signing key to the claimed credential hash
+  const claimed = await readStoredClaimedAdmin();
+  if (claimed) {
+    return crypto
+      .createHmac('sha256', 'teleflix-claimed-session-v1')
+      .update(`${claimed.salt}:${claimed.hash}`)
+      .digest('hex');
+  }
+
+  if (globalAdmin.__teleflixAdminSigningSecret) {
+    return globalAdmin.__teleflixAdminSigningSecret;
+  }
+
+  const persisted = await readStorageJson<{ secret?: string }>(ADMIN_SESSION_KEY_FILE);
+  if (persisted?.secret && persisted.secret.length >= 32) {
+    globalAdmin.__teleflixAdminSigningSecret = persisted.secret;
+    return persisted.secret;
+  }
+
+  const fresh = crypto.randomBytes(32).toString('hex');
+  globalAdmin.__teleflixAdminSigningSecret = fresh;
+  await writeStorageJson(ADMIN_SESSION_KEY_FILE, { secret: fresh }).catch(() => {});
+  return fresh;
 }
 
 function hashPassword(password: string, salt: string): string {
@@ -325,7 +367,10 @@ export async function deleteAdminOperator(id: string): Promise<boolean> {
   return true;
 }
 
-export function issueAdminToken(meta?: { role?: 'admin' | 'editor'; label?: string }): string {
+export async function issueAdminToken(meta?: {
+  role?: 'admin' | 'editor';
+  label?: string;
+}): Promise<string> {
   const now = Date.now();
   const payload = Buffer.from(
     JSON.stringify({
@@ -336,24 +381,26 @@ export function issueAdminToken(meta?: { role?: 'admin' | 'editor'; label?: stri
       nonce: crypto.randomBytes(8).toString('hex'),
     })
   ).toString('base64url');
+  const signingSecret = await getSigningSecret();
   const sig = crypto
-    .createHmac('sha256', getSigningSecret())
+    .createHmac('sha256', signingSecret)
     .update(payload)
     .digest('base64url');
   return `${payload}.${sig}`;
 }
 
-export function verifyAdminToken(
+export async function verifyAdminToken(
   token: string | null | undefined
-): { valid: boolean; role?: 'admin' | 'editor'; label?: string } {
+): Promise<{ valid: boolean; role?: 'admin' | 'editor'; label?: string }> {
   if (!token || typeof token !== 'string') return { valid: false };
   const parts = token.split('.');
   if (parts.length !== 2) return { valid: false };
   const [payload, sig] = parts;
   if (!payload || !sig) return { valid: false };
 
+  const signingSecret = await getSigningSecret();
   const expectedSig = crypto
-    .createHmac('sha256', getSigningSecret())
+    .createHmac('sha256', signingSecret)
     .update(payload)
     .digest('base64url');
 
@@ -379,18 +426,25 @@ export function verifyAdminToken(
 
 export function extractBearerToken(req: NextRequest): string | null {
   const auth = req.headers.get('authorization');
-  if (!auth) return null;
-  const match = auth.match(/^Bearer\s+([A-Za-z0-9._-]+)$/i);
-  return match ? match[1] : null;
+  if (auth) {
+    const match = auth.match(/^Bearer\s+([A-Za-z0-9._-]+)$/i);
+    if (match) return match[1];
+  }
+  const cookieToken = req.cookies.get(ADMIN_SESSION_COOKIE_NAME)?.value?.trim();
+  if (cookieToken && /^[A-Za-z0-9._-]+$/.test(cookieToken)) {
+    return cookieToken;
+  }
+  return null;
 }
 
-export function requireAdminRequest(
+export async function requireAdminRequest(
   req: NextRequest
-):
+): Promise<
   | { ok: true; role: 'admin' | 'editor'; label: string }
-  | { ok: false; status: number; error: string } {
+  | { ok: false; status: number; error: string }
+> {
   const token = extractBearerToken(req);
-  const check = verifyAdminToken(token);
+  const check = await verifyAdminToken(token);
   if (!check.valid) {
     return {
       ok: false,

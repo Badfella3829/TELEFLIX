@@ -8,7 +8,7 @@ import {
 import { verifySameOriginRequest } from '@/lib/security';
 
 export async function GET(req: NextRequest) {
-  const auth = requireAdminRequest(req);
+  const auth = await requireAdminRequest(req);
   if (!auth.ok) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
@@ -19,7 +19,7 @@ export async function GET(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
-    const auth = requireAdminRequest(req);
+    const auth = await requireAdminRequest(req);
     if (!auth.ok) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }

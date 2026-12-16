@@ -17,7 +17,7 @@ const VALID_CATEGORIES = new Set<ActivityCategory>([
 ]);
 
 export async function GET(req: NextRequest) {
-  const auth = requireAdminRequest(req);
+  const auth = await requireAdminRequest(req);
   if (!auth.ok) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
@@ -34,7 +34,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = requireAdminRequest(req);
+  const auth = await requireAdminRequest(req);
   if (!auth.ok) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }

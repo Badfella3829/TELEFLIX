@@ -5,6 +5,7 @@ import {
   filterAdminCatalogVideos,
   validateCatalogPatch,
 } from './admin-helpers';
+import { issueAdminToken, verifyAdminToken } from './admin-auth';
 import type { ChannelConfig, VideoItem } from './telegram-parser';
 
 const SAMPLE_CHANNEL: ChannelConfig = {
@@ -105,4 +106,28 @@ test('computeAdminMetrics aggregates counts, byte totals, and stream modes accur
   assert.equal(metrics.publicStreamCount, 1);
   assert.equal(metrics.botStreamCount, 0);
   assert.equal(metrics.syncModeLabel, '2GB+ MTProto');
+});
+
+test('issueAdminToken and verifyAdminToken stay consistent across simulated workers without ADMIN_SESSION_SECRET', async () => {
+  const prevPasscode = process.env.ADMIN_PASSCODE;
+  const prevSessionSecret = process.env.ADMIN_SESSION_SECRET;
+  try {
+    delete process.env.ADMIN_SESSION_SECRET;
+    process.env.ADMIN_PASSCODE = 'test-passcode-stability-2026';
+
+    const token = await issueAdminToken({ role: 'admin', label: 'QA Admin' });
+
+    // Simulate another container/worker clearing in-memory signing secret cache
+    delete (globalThis as Record<string, unknown>).__teleflixAdminSigningSecret;
+
+    const verified = await verifyAdminToken(token);
+    assert.equal(verified.valid, true);
+    assert.equal(verified.role, 'admin');
+    assert.equal(verified.label, 'QA Admin');
+  } finally {
+    if (prevPasscode === undefined) delete process.env.ADMIN_PASSCODE;
+    else process.env.ADMIN_PASSCODE = prevPasscode;
+    if (prevSessionSecret === undefined) delete process.env.ADMIN_SESSION_SECRET;
+    else process.env.ADMIN_SESSION_SECRET = prevSessionSecret;
+  }
 });

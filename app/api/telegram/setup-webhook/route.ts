@@ -39,7 +39,7 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = requireAdminRequest(req);
+    const auth = await requireAdminRequest(req);
     if (!auth.ok) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }
@@ -110,7 +110,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const startedAt = Date.now();
   try {
-    const auth = requireAdminRequest(req);
+    const auth = await requireAdminRequest(req);
     if (!auth.ok) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }
@@ -248,7 +248,7 @@ export async function POST(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   const startedAt = Date.now();
   try {
-    const auth = requireAdminRequest(req);
+    const auth = await requireAdminRequest(req);
     if (!auth.ok) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }

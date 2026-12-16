@@ -6,7 +6,7 @@ import { checkRateLimit, getClientIp, verifySameOriginRequest } from '@/lib/secu
 
 export async function POST(req: NextRequest) {
   try {
-    const auth = requireAdminRequest(req);
+    const auth = await requireAdminRequest(req);
     if (!auth.ok) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
     }

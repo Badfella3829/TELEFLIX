@@ -10,6 +10,7 @@ export interface AuthStatusPayload {
   source: 'env' | 'claimed' | 'unclaimed';
   role?: 'admin' | 'editor' | null;
   label?: string | null;
+  token?: string;
 }
 
 interface AdminAuthGateProps {

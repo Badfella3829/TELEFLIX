@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   Activity,
@@ -286,13 +286,27 @@ export default function AdminConsole() {
     [fetchLogs, fetchOperators, fetchWebhookStatus]
   );
 
+  const loadWorkspaceRef = useRef(loadWorkspaceData);
+  useEffect(() => {
+    loadWorkspaceRef.current = loadWorkspaceData;
+  }, [loadWorkspaceData]);
+
   useEffect(() => {
     let active = true;
     (async () => {
       try {
         const res = await fetch('/api/admin/auth');
         const data = (await res.json()) as AuthStatusPayload;
-        if (active) setAuthStatus(data);
+        if (!active) return;
+        setAuthStatus(data);
+        if (data.authenticated && data.token) {
+          setAdminToken(data.token);
+          setSessionIdentity({
+            role: data.role || 'admin',
+            label: data.label || 'Primary Admin',
+          });
+          await loadWorkspaceRef.current(data.token, data.role || 'admin');
+        }
       } catch {
         if (active) setAuthError('Unable to check admin status.');
       } finally {
@@ -328,6 +342,11 @@ export default function AdminConsole() {
     setCatalog(null);
     setErrorMsg(null);
     setSuccessMsg(null);
+    void fetch('/api/admin/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'logout' }),
+    }).catch(() => {});
   };
 
   const switchSection = (id: AdminSectionId) => {
