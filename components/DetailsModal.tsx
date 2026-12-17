@@ -26,7 +26,10 @@ export default function DetailsModal({
     if (!video) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    if (video.videoUrl.startsWith('/api/telegram/mtproto/stream')) {
+    if (
+      video.videoUrl.startsWith('/api/telegram/mtproto/stream') ||
+      video.videoUrl.startsWith('/api/telegram/public-media')
+    ) {
       const sep = video.videoUrl.includes('?') ? '&' : '?';
       fetch(`${video.videoUrl}${sep}warm=1`).catch(() => {});
     }

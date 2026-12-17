@@ -55,6 +55,7 @@ export async function GET(req: NextRequest) {
   const post = req.nextUrl.searchParams.get('post')?.trim() || '';
   const kind = req.nextUrl.searchParams.get('kind') === 'thumb' ? 'thumb' : 'video';
   const rawUrl = req.nextUrl.searchParams.get('url')?.trim() || '';
+  const isWarmOnly = req.nextUrl.searchParams.get('warm') === '1';
 
   try {
     const hasValidPost = /^[A-Za-z0-9_]{4,32}\/\d{1,12}$/.test(post);
@@ -71,6 +72,13 @@ export async function GET(req: NextRequest) {
     const cache = getPublicMediaCache();
     const cached = hasValidPost ? cache.get(post) : undefined;
     const cacheValid = cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS;
+
+    if (isWarmOnly && hasValidPost) {
+      if (!cacheValid) {
+        void resolveFreshPostMedia(post).catch(() => {});
+      }
+      return NextResponse.json({ ok: true, warming: !cacheValid }, { status: 202 });
+    }
 
     let targetUrl =
       (cacheValid ? (kind === 'thumb' ? cached.thumbUrl : cached.videoUrl) : undefined) ||

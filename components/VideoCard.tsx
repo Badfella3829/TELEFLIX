@@ -28,19 +28,23 @@ export default function VideoCard({
 }: VideoCardProps) {
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const scheduleWarm = () => {
+  const warmNow = () => {
     if (
       warmedCardIds.has(video.id) ||
-      !video.videoUrl.startsWith('/api/telegram/mtproto/stream')
+      (!video.videoUrl.startsWith('/api/telegram/mtproto/stream') &&
+        !video.videoUrl.startsWith('/api/telegram/public-media'))
     ) {
       return;
     }
+    warmedCardIds.add(video.id);
+    const sep = video.videoUrl.includes('?') ? '&' : '?';
+    fetch(`${video.videoUrl}${sep}warm=1`).catch(() => {});
+  };
+
+  const scheduleWarm = () => {
+    if (warmedCardIds.has(video.id)) return;
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
-    hoverTimerRef.current = setTimeout(() => {
-      warmedCardIds.add(video.id);
-      const sep = video.videoUrl.includes('?') ? '&' : '?';
-      fetch(`${video.videoUrl}${sep}warm=1`).catch(() => {});
-    }, 180);
+    hoverTimerRef.current = setTimeout(warmNow, 110);
   };
 
   const cancelWarm = () => {
@@ -62,6 +66,8 @@ export default function VideoCard({
       className="flex items-stretch gap-1"
       onMouseEnter={scheduleWarm}
       onMouseLeave={cancelWarm}
+      onPointerDown={warmNow}
+      onFocus={scheduleWarm}
     >
       {rank !== undefined && (
         <span

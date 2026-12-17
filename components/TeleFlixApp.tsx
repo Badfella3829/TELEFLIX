@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   PublicVideoItem,
@@ -109,12 +109,18 @@ export default function TeleFlixApp({ initialVideos }: TeleFlixAppProps) {
   const [progressMap, setProgressMap] = useState<Record<string, WatchProgressEntry>>({});
   const [myListIds, setMyListIds] = useState<string[]>([]);
 
+  const progressRef = useRef<Record<string, WatchProgressEntry>>({});
+  const lastUiSyncRef = useRef<Record<string, number>>({});
+  const warmedHeroIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     queueMicrotask(() => {
       try {
         const rawProgress = localStorage.getItem(PROGRESS_STORAGE_KEY);
         if (rawProgress) {
-          setProgressMap(sanitizeProgressMap(JSON.parse(rawProgress)));
+          const parsed = sanitizeProgressMap(JSON.parse(rawProgress));
+          progressRef.current = parsed;
+          setProgressMap(parsed);
         }
         const rawList = localStorage.getItem(MY_LIST_STORAGE_KEY);
         if (rawList) {
@@ -135,31 +141,38 @@ export default function TeleFlixApp({ initialVideos }: TeleFlixAppProps) {
   }, []);
 
   const handleProgressUpdate = useCallback(
-    (videoId: string, currentTime: number, duration: number) => {
+    (videoId: string, currentTime: number, duration: number, flush = false) => {
       if (!duration || duration <= 0) return;
       const percent = Math.min(100, Math.max(0, (currentTime / duration) * 100));
-      setProgressMap((prev) => {
-        const existing = prev[videoId];
-        if (existing && Math.abs(existing.currentTime - currentTime) < 1.5 && percent < 95) {
-          return prev;
-        }
-        const next = {
-          ...prev,
-          [videoId]: {
-            videoId,
-            currentTime,
-            duration,
-            percent,
-            updatedAt: new Date().toISOString(),
-          },
-        };
-        try {
-          localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // Ignore quota errors
-        }
-        return next;
-      });
+      const existing = progressRef.current[videoId];
+      if (!flush && existing && Math.abs(existing.currentTime - currentTime) < 2 && percent < 95) {
+        return;
+      }
+
+      const entry: WatchProgressEntry = {
+        videoId,
+        currentTime,
+        duration,
+        percent,
+        updatedAt: new Date().toISOString(),
+      };
+      const next = {
+        ...progressRef.current,
+        [videoId]: entry,
+      };
+      progressRef.current = next;
+      try {
+        localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore quota errors
+      }
+
+      // Only trigger full homepage swimlane re-renders when flushed or every >= 6 seconds
+      const lastUiTime = lastUiSyncRef.current[videoId] ?? -100;
+      if (flush || Math.abs(currentTime - lastUiTime) >= 6 || percent >= 95) {
+        lastUiSyncRef.current[videoId] = currentTime;
+        setProgressMap(next);
+      }
     },
     []
   );
@@ -209,6 +222,23 @@ export default function TeleFlixApp({ initialVideos }: TeleFlixAppProps) {
     if (filteredVideos.length > 0) return filteredVideos;
     return videos;
   }, [filteredVideos, videos]);
+
+  const leadHeroId = heroVideos[0]?.id ?? '';
+  const leadHeroUrl = heroVideos[0]?.videoUrl ?? '';
+
+  useEffect(() => {
+    if (!leadHeroId || !leadHeroUrl) return;
+    if (warmedHeroIdRef.current === leadHeroId) return;
+    if (
+      !leadHeroUrl.startsWith('/api/telegram/mtproto/stream') &&
+      !leadHeroUrl.startsWith('/api/telegram/public-media')
+    ) {
+      return;
+    }
+    warmedHeroIdRef.current = leadHeroId;
+    const sep = leadHeroUrl.includes('?') ? '&' : '?';
+    fetch(`${leadHeroUrl}${sep}warm=1`).catch(() => {});
+  }, [leadHeroId, leadHeroUrl]);
 
   const swimlanes = useMemo(() => {
     return groupVideosIntoSwimlanes(videos, progressMap, myListIds);

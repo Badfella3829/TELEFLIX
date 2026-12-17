@@ -36,7 +36,12 @@ interface VideoPlayerModalProps {
   savedProgress?: WatchProgressEntry;
   onClose: () => void;
   onSelectVideo: (video: PublicVideoItem) => void;
-  onProgressUpdate: (videoId: string, currentTime: number, duration: number) => void;
+  onProgressUpdate: (
+    videoId: string,
+    currentTime: number,
+    duration: number,
+    flush?: boolean
+  ) => void;
 }
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -66,6 +71,7 @@ function VideoPlayerInner({
   const autoRecoveryCountRef = useRef<number>(0);
   const lastRecoveryTimeRef = useRef<number>(0);
   const hasLoadedMetadataRef = useRef<boolean>(false);
+  const warmedNextIdRef = useRef<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
@@ -155,7 +161,7 @@ function VideoPlayerInner({
           ? el.duration
           : duration || video.durationSeconds;
       if (d > 0 && el.currentTime > 0) {
-        onProgressUpdate(video.id, el.currentTime, d);
+        onProgressUpdate(video.id, el.currentTime, d, true);
       }
     }
     if (document.pictureInPictureElement) {
@@ -420,7 +426,9 @@ function VideoPlayerInner({
               onLoadStart={() => setIsBuffering(true)}
               onWaiting={() => setIsBuffering(true)}
               onSeeking={() => setIsBuffering(true)}
+              onLoadedData={() => setIsBuffering(false)}
               onCanPlay={() => setIsBuffering(false)}
+              onCanPlayThrough={() => setIsBuffering(false)}
               onPlaying={() => {
                 if (autoRetryTimerRef.current) {
                   clearTimeout(autoRetryTimerRef.current);
@@ -429,6 +437,16 @@ function VideoPlayerInner({
                 setIsBuffering(false);
                 setIsPlaying(true);
                 wakeHud();
+                if (
+                  nextVideo &&
+                  warmedNextIdRef.current !== nextVideo.id &&
+                  (nextVideo.videoUrl.startsWith('/api/telegram/mtproto/stream') ||
+                    nextVideo.videoUrl.startsWith('/api/telegram/public-media'))
+                ) {
+                  warmedNextIdRef.current = nextVideo.id;
+                  const sep = nextVideo.videoUrl.includes('?') ? '&' : '?';
+                  fetch(`${nextVideo.videoUrl}${sep}warm=1`).catch(() => {});
+                }
               }}
               onLoadedMetadata={(e) => {
                 hasLoadedMetadataRef.current = true;
@@ -487,6 +505,9 @@ function VideoPlayerInner({
                 const el = e.currentTarget;
                 const ct = el.currentTime;
                 const d = Number.isFinite(el.duration) ? el.duration : totalDuration;
+                if (!el.paused && el.readyState >= 3) {
+                  setIsBuffering(false);
+                }
                 lastKnownTimeRef.current = ct;
                 if (
                   autoRecoveryCountRef.current > 0 &&
@@ -532,7 +553,7 @@ function VideoPlayerInner({
                   if (autoRetryTimerRef.current) clearTimeout(autoRetryTimerRef.current);
                   autoRetryTimerRef.current = setTimeout(() => {
                     setRetryCount((c) => c + 1);
-                  }, 600 * attemptNum);
+                  }, 250 * attemptNum);
                   return true;
                 };
 

@@ -120,7 +120,7 @@ class AsyncSemaphore {
 
 function getChunkSemaphore(): AsyncSemaphore {
   if (!globalMtproto.__teleflixMtprotoChunkSem) {
-    globalMtproto.__teleflixMtprotoChunkSem = new AsyncSemaphore(4);
+    globalMtproto.__teleflixMtprotoChunkSem = new AsyncSemaphore(6);
   }
   return globalMtproto.__teleflixMtprotoChunkSem;
 }
@@ -196,10 +196,10 @@ const MSG_CACHE_TTL_MS = 20 * 60 * 1000;
 const THUMB_CACHE_TTL_MS = 20 * 60 * 1000;
 const MAX_THUMB_CACHE_ENTRIES = 120;
 const CHUNK_CACHE_TTL_MS = 8 * 60 * 1000;
-const MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB sliding chunk cache
-const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB aligned chunk for fast Time-To-First-Byte & instant seeks
+const MAX_CHUNK_CACHE_BYTES = 96 * 1024 * 1024; // 96 MB sliding chunk cache
+const CHUNK_SIZE_BYTES = 512 * 1024; // 512 KB aligned MTProto part size halves Telegram RPC round-trips
 const MAX_MTPROTO_RANGE_SLICE_BYTES = 8 * 1024 * 1024; // 8 MB bounded HTTP 206 slices prevent long-lived stream drops
-const PREFETCH_AHEAD_CHUNKS = 2; // Pipeline 512 KB ahead without saturating parallel chunk slots
+const PREFETCH_AHEAD_CHUNKS = 3; // Pipeline 1.5 MB ahead while streaming
 const IDLE_HEALTH_CHECK_MS = 45 * 1000; // Re-verify idle main socket only when zero active operations are running
 
 function getPendingAuthMap(): Map<string, PendingPhoneAuth> {
@@ -1925,6 +1925,25 @@ export async function streamMtprotoMessageMedia(params: {
 
   remaining -= firstSlice.length;
   currentOffset += firstSlice.length;
+
+  // When a video starts from byte 0, browsers inspect ftyp then immediately seek to EOF for moov/Cues.
+  // Pre-warm the EOF chunk concurrently so that follow-up range request hits memory immediately.
+  if (start === 0 && fileSize > CHUNK_SIZE_BYTES && !params.signal.aborted) {
+    const tailOffset =
+      Math.floor(Math.max(0, fileSize - CHUNK_SIZE_BYTES) / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES;
+    if (tailOffset > CHUNK_SIZE_BYTES) {
+      const tailKey = `${params.channel}:${params.msgId}:${tailOffset}`;
+      if (!getCachedChunk(tailKey) && !getInflightChunkMap().has(tailKey)) {
+        getAlignedDocChunk({
+          client,
+          channel: params.channel,
+          msgId: params.msgId,
+          cached,
+          alignedOffset: tailOffset,
+        }).catch(() => {});
+      }
+    }
+  }
 
   const headers = new Headers({
     'Content-Type': cached.mimeType,

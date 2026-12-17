@@ -14,6 +14,22 @@ interface HeroBannerProps {
   onToggleMyList: (videoId: string) => void;
 }
 
+const warmedHeroIds = new Set<string>();
+
+function warmHeroVideo(video: PublicVideoItem | null) {
+  if (
+    !video ||
+    warmedHeroIds.has(video.id) ||
+    (!video.videoUrl.startsWith('/api/telegram/mtproto/stream') &&
+      !video.videoUrl.startsWith('/api/telegram/public-media'))
+  ) {
+    return;
+  }
+  warmedHeroIds.add(video.id);
+  const sep = video.videoUrl.includes('?') ? '&' : '?';
+  fetch(`${video.videoUrl}${sep}warm=1`).catch(() => {});
+}
+
 export default function HeroBanner({
   videos,
   progressMap,
@@ -35,6 +51,12 @@ export default function HeroBanner({
     }, 9000);
     return () => clearInterval(timer);
   }, [featured.length]);
+
+  useEffect(() => {
+    if (video) {
+      warmHeroVideo(video);
+    }
+  }, [video]);
 
   if (!video) {
     return (
