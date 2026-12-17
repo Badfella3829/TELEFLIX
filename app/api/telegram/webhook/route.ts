@@ -7,6 +7,7 @@ import {
   getActiveWebhookSecret,
   readCatalogStore,
   telegramMessageToVideoItem,
+  withCatalogWriteLock,
   writeCatalogStore,
 } from '@/lib/channel-store';
 
@@ -49,31 +50,40 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, ignored: true, reason: 'No channel_post payload' });
     }
 
-    const store = await readCatalogStore();
-    const mapped = telegramMessageToVideoItem(msg, store.channel.channelTitle);
+    const outcome = await withCatalogWriteLock(async () => {
+      const store = await readCatalogStore({ skipAutoSync: true });
+      const mapped = telegramMessageToVideoItem(msg, store.channel.channelTitle);
 
-    if (!mapped) {
+      if (!mapped) {
+        return { ignored: true as const };
+      }
+
+      const filtered = store.videos.filter((v) => v.id !== mapped.id);
+      const nextChannelTitle = msg.chat?.title || store.channel.channelTitle;
+      const nextChannelHandle = msg.chat?.username
+        ? `@${msg.chat.username}`
+        : store.channel.channelHandle;
+
+      const updatedStore = {
+        channel: {
+          ...store.channel,
+          channelTitle: nextChannelTitle,
+          channelHandle: nextChannelHandle,
+          syncMode: 'bot' as const,
+          lastSyncedAt: new Date().toISOString(),
+        },
+        videos: [mapped, ...filtered],
+      };
+
+      await writeCatalogStore(updatedStore);
+      return { ignored: false as const, mapped, nextChannelHandle };
+    });
+
+    if (outcome.ignored) {
       return NextResponse.json({ ok: true, ignored: true, reason: 'Post does not contain video media' });
     }
 
-    const filtered = store.videos.filter((v) => v.id !== mapped.id);
-    const nextChannelTitle = msg.chat?.title || store.channel.channelTitle;
-    const nextChannelHandle = msg.chat?.username
-      ? `@${msg.chat.username}`
-      : store.channel.channelHandle;
-
-    const updatedStore = {
-      channel: {
-        ...store.channel,
-        channelTitle: nextChannelTitle,
-        channelHandle: nextChannelHandle,
-        syncMode: 'bot' as const,
-        lastSyncedAt: new Date().toISOString(),
-      },
-      videos: [mapped, ...filtered],
-    };
-
-    await writeCatalogStore(updatedStore);
+    const { mapped, nextChannelHandle } = outcome;
     try {
       revalidatePath('/');
     } catch {

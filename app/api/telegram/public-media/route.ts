@@ -18,6 +18,7 @@ interface CachedPostMedia {
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const globalCache = globalThis as typeof globalThis & {
   __teleflixPublicMediaCache?: Map<string, CachedPostMedia>;
+  __teleflixPublicMediaInflight?: Map<string, Promise<CachedPostMedia>>;
 };
 
 function getMediaCache(): Map<string, CachedPostMedia> {
@@ -25,6 +26,13 @@ function getMediaCache(): Map<string, CachedPostMedia> {
     globalCache.__teleflixPublicMediaCache = new Map<string, CachedPostMedia>();
   }
   return globalCache.__teleflixPublicMediaCache;
+}
+
+function getInflightPostMap(): Map<string, Promise<CachedPostMedia>> {
+  if (!globalCache.__teleflixPublicMediaInflight) {
+    globalCache.__teleflixPublicMediaInflight = new Map<string, Promise<CachedPostMedia>>();
+  }
+  return globalCache.__teleflixPublicMediaInflight;
 }
 
 function inferContentType(upstreamType: string | null, url: string, kind: string): string {
@@ -76,7 +84,14 @@ function extractMediaFromEmbedHtml(html: string): {
 }
 
 async function resolveFreshPostMedia(post: string): Promise<CachedPostMedia> {
-  const [channel, msgId] = post.split('/');
+  const inflightMap = getInflightPostMap();
+  const existing = inflightMap.get(post);
+  if (existing) {
+    return existing;
+  }
+
+  const run = (async (): Promise<CachedPostMedia> => {
+    const [channel, msgId] = post.split('/');
   const headers = {
     'User-Agent':
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -140,7 +155,15 @@ async function resolveFreshPostMedia(post: string): Promise<CachedPostMedia> {
     }
   }
 
-  return { fetchedAt: Date.now() };
+    return { fetchedAt: Date.now() };
+  })().finally(() => {
+    if (inflightMap.get(post) === run) {
+      inflightMap.delete(post);
+    }
+  });
+
+  inflightMap.set(post, run);
+  return run;
 }
 
 async function tryMtprotoFallback(

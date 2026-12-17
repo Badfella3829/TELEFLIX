@@ -110,7 +110,39 @@ const globalRuntime = globalThis as typeof globalThis & {
   __teleflixWebhookSecret?: string;
   __teleflixCatalogCache?: CatalogStoreState;
   __teleflixSettingsCache?: AdminPanelSettings;
+  __teleflixCatalogWriteChain?: Promise<void>;
+  __teleflixSettingsWriteChain?: Promise<void>;
 };
+
+export async function withCatalogWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = globalRuntime.__teleflixCatalogWriteChain || Promise.resolve();
+  let releaseLock!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  globalRuntime.__teleflixCatalogWriteChain = prev.catch(() => {}).then(() => gate);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    releaseLock();
+  }
+}
+
+async function withSettingsWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = globalRuntime.__teleflixSettingsWriteChain || Promise.resolve();
+  let releaseLock!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  globalRuntime.__teleflixSettingsWriteChain = prev.catch(() => {}).then(() => gate);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    releaseLock();
+  }
+}
 
 function ensureRuntimeSecretsLoaded(): void {
   const stored = readStorageJsonSync<StoredRuntimeSecrets>(RUNTIME_SECRETS_FILENAME);
@@ -376,50 +408,54 @@ export async function updateCatalogVideo(
   videoId: string,
   patch: ValidatedCatalogPatch
 ): Promise<CatalogStoreState | null> {
-  const store = await readCatalogStore({ skipAutoSync: true });
-  const idx = store.videos.findIndex((v) => v.id === videoId);
-  if (idx === -1) return null;
+  return withCatalogWriteLock(async () => {
+    const store = await readCatalogStore({ skipAutoSync: true });
+    const idx = store.videos.findIndex((v) => v.id === videoId);
+    if (idx === -1) return null;
 
-  const existing = store.videos[idx];
-  const updatedVideo: VideoItem = {
-    ...existing,
-    ...patch,
-  };
-  const nextVideos = [...store.videos];
-  nextVideos[idx] = updatedVideo;
-  const nextState: CatalogStoreState = {
-    channel: store.channel,
-    videos: nextVideos,
-  };
-  await writeCatalogStore(nextState);
-  void recordActivityLog({
-    category: 'catalog',
-    status: 'ok',
-    action: 'Updated Title',
-    detail: `Updated "${updatedVideo.title}" (${updatedVideo.category}).`,
-    channel: store.channel.channelHandle,
+    const existing = store.videos[idx];
+    const updatedVideo: VideoItem = {
+      ...existing,
+      ...patch,
+    };
+    const nextVideos = [...store.videos];
+    nextVideos[idx] = updatedVideo;
+    const nextState: CatalogStoreState = {
+      channel: store.channel,
+      videos: nextVideos,
+    };
+    await writeCatalogStore(nextState);
+    void recordActivityLog({
+      category: 'catalog',
+      status: 'ok',
+      action: 'Updated Title',
+      detail: `Updated "${updatedVideo.title}" (${updatedVideo.category}).`,
+      channel: store.channel.channelHandle,
+    });
+    return nextState;
   });
-  return nextState;
 }
 
 export async function deleteCatalogVideo(videoId: string): Promise<CatalogStoreState | null> {
-  const store = await readCatalogStore({ skipAutoSync: true });
-  const target = store.videos.find((v) => v.id === videoId);
-  if (!target) return null;
+  return withCatalogWriteLock(async () => {
+    const store = await readCatalogStore({ skipAutoSync: true });
+    const target = store.videos.find((v) => v.id === videoId);
+    if (!target) return null;
 
-  const nextState: CatalogStoreState = {
-    channel: store.channel,
-    videos: store.videos.filter((v) => v.id !== videoId),
-  };
-  await writeCatalogStore(nextState);
-  void recordActivityLog({
-    category: 'catalog',
-    status: 'warn',
-    action: 'Removed Title',
-    detail: `Removed "${target.title}" from catalog.`,
-    channel: store.channel.channelHandle,
+    const nextState: CatalogStoreState = {
+      channel: store.channel,
+      videos: store.videos.filter((v) => v.id !== videoId),
+    };
+    await writeCatalogStore(nextState);
+    void recordActivityLog({
+      category: 'catalog',
+      status: 'warn',
+      action: 'Removed Title',
+      detail: `Removed "${target.title}" from catalog.`,
+      channel: store.channel.channelHandle,
+    });
+    return nextState;
   });
-  return nextState;
 }
 
 function isValidAutoSyncInterval(value: unknown): value is AutoSyncInterval {
@@ -451,24 +487,26 @@ export async function getAdminPanelSettings(): Promise<AdminPanelSettings> {
 export async function updateAdminPanelSettings(
   patch: Partial<Pick<AdminPanelSettings, 'autoSyncInterval' | 'publicCatalogEnabled' | 'autoWarmStreams'>>
 ): Promise<AdminPanelSettings> {
-  const current = await getAdminPanelSettings();
-  const next: AdminPanelSettings = {
-    autoSyncInterval: isValidAutoSyncInterval(patch.autoSyncInterval)
-      ? patch.autoSyncInterval
-      : current.autoSyncInterval,
-    publicCatalogEnabled:
-      typeof patch.publicCatalogEnabled === 'boolean'
-        ? patch.publicCatalogEnabled
-        : current.publicCatalogEnabled,
-    autoWarmStreams:
-      typeof patch.autoWarmStreams === 'boolean'
-        ? patch.autoWarmStreams
-        : current.autoWarmStreams,
-    updatedAt: new Date().toISOString(),
-  };
-  globalRuntime.__teleflixSettingsCache = next;
-  await writeStorageJson(SETTINGS_FILENAME, next);
-  return next;
+  return withSettingsWriteLock(async () => {
+    const current = await getAdminPanelSettings();
+    const next: AdminPanelSettings = {
+      autoSyncInterval: isValidAutoSyncInterval(patch.autoSyncInterval)
+        ? patch.autoSyncInterval
+        : current.autoSyncInterval,
+      publicCatalogEnabled:
+        typeof patch.publicCatalogEnabled === 'boolean'
+          ? patch.publicCatalogEnabled
+          : current.publicCatalogEnabled,
+      autoWarmStreams:
+        typeof patch.autoWarmStreams === 'boolean'
+          ? patch.autoWarmStreams
+          : current.autoWarmStreams,
+      updatedAt: new Date().toISOString(),
+    };
+    globalRuntime.__teleflixSettingsCache = next;
+    await writeStorageJson(SETTINGS_FILENAME, next);
+    return next;
+  });
 }
 
 interface TelegramApiResponse<T> {
@@ -564,7 +602,7 @@ export async function syncChannelFromTelegram(params: {
         channel: mtSynced.channel,
         videos: mtSynced.videos,
       };
-      await writeCatalogStore(nextState);
+      await withCatalogWriteLock(() => writeCatalogStore(nextState));
       void warmMtprotoVideosInBackground(nextState.videos);
       const syncNote =
         mtSynced.videos.length > 0
@@ -805,7 +843,7 @@ export async function syncChannelFromTelegram(params: {
         videos: mergedVideos,
       };
 
-      await writeCatalogStore(nextState);
+      await withCatalogWriteLock(() => writeCatalogStore(nextState));
       void recordActivityLog({
         category: 'sync',
         status: 'ok',
@@ -896,7 +934,7 @@ export async function syncChannelFromTelegram(params: {
       videos: parsed.videos,
     };
 
-    await writeCatalogStore(nextState);
+    await withCatalogWriteLock(() => writeCatalogStore(nextState));
 
     const unplayableCount = parsed.videos.filter((v) => Boolean(v.playableNotice)).length;
     const baseNote =

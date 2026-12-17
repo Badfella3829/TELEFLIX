@@ -74,10 +74,12 @@ const globalMtproto = globalThis as typeof globalThis & {
   __teleflixMtprotoClient?: TelegramClient | null;
   __teleflixMtprotoClientKey?: string;
   __teleflixMtprotoLastActiveAt?: number;
+  __teleflixMtprotoActiveOps?: number;
   __teleflixMtprotoConnecting?: Promise<TelegramClient> | null;
   __teleflixMtprotoHealthChecking?: Promise<boolean> | null;
   __teleflixMtprotoPendingAuth?: Map<string, PendingPhoneAuth>;
   __teleflixMtprotoMsgCache?: Map<string, CachedMtprotoMessage>;
+  __teleflixMtprotoMsgInflight?: Map<string, Promise<CachedMtprotoMessage>>;
   __teleflixMtprotoThumbCache?: Map<string, CachedThumbEntry>;
   __teleflixMtprotoThumbInflight?: Map<string, Promise<Buffer>>;
   __teleflixMtprotoChunkCache?: Map<string, CachedChunkEntry>;
@@ -87,7 +89,62 @@ const globalMtproto = globalThis as typeof globalThis & {
   >;
   __teleflixMtprotoChunkCacheBytes?: number;
   __teleflixMtprotoWarmedVideos?: Map<string, number>;
+  __teleflixMtprotoWarmingPromise?: Promise<void> | null;
+  __teleflixMtprotoSenderLocks?: WeakMap<TelegramClient, Map<number, Promise<unknown>>>;
+  __teleflixMtprotoChunkSem?: AsyncSemaphore;
+  __teleflixMtprotoThumbSem?: AsyncSemaphore;
 };
+
+class AsyncSemaphore {
+  private active = 0;
+  private queue: Array<() => void> = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => {
+        this.queue.push(resolve);
+      });
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active = Math.max(0, this.active - 1);
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
+function getChunkSemaphore(): AsyncSemaphore {
+  if (!globalMtproto.__teleflixMtprotoChunkSem) {
+    globalMtproto.__teleflixMtprotoChunkSem = new AsyncSemaphore(4);
+  }
+  return globalMtproto.__teleflixMtprotoChunkSem;
+}
+
+function getThumbSemaphore(): AsyncSemaphore {
+  if (!globalMtproto.__teleflixMtprotoThumbSem) {
+    globalMtproto.__teleflixMtprotoThumbSem = new AsyncSemaphore(3);
+  }
+  return globalMtproto.__teleflixMtprotoThumbSem;
+}
+
+async function trackActiveOp<T>(fn: () => Promise<T>): Promise<T> {
+  globalMtproto.__teleflixMtprotoActiveOps = (globalMtproto.__teleflixMtprotoActiveOps || 0) + 1;
+  try {
+    const res = await fn();
+    globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
+    return res;
+  } finally {
+    globalMtproto.__teleflixMtprotoActiveOps = Math.max(
+      0,
+      (globalMtproto.__teleflixMtprotoActiveOps || 1) - 1
+    );
+  }
+}
 
 function ensureMtprotoLoaded(): void {
   const stored = readStorageJsonSync<StoredMtprotoCredentials>(MTPROTO_STORE_FILENAME);
@@ -131,8 +188,8 @@ const CHUNK_CACHE_TTL_MS = 8 * 60 * 1000;
 const MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB sliding chunk cache
 const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB aligned chunk for fast Time-To-First-Byte & instant seeks
 const MAX_MTPROTO_RANGE_SLICE_BYTES = 8 * 1024 * 1024; // 8 MB bounded HTTP 206 slices prevent long-lived stream drops
-const PREFETCH_AHEAD_CHUNKS = 3; // Pipeline 768 KB ahead after initial byte delivery
-const IDLE_HEALTH_CHECK_MS = 35 * 1000; // Re-verify socket if idle past GramJS 30s media sender release window
+const PREFETCH_AHEAD_CHUNKS = 2; // Pipeline 512 KB ahead without saturating parallel chunk slots
+const IDLE_HEALTH_CHECK_MS = 45 * 1000; // Re-verify idle main socket only when zero active operations are running
 
 function getPendingAuthMap(): Map<string, PendingPhoneAuth> {
   if (!globalMtproto.__teleflixMtprotoPendingAuth) {
@@ -206,6 +263,13 @@ function getMsgCache(): Map<string, CachedMtprotoMessage> {
     globalMtproto.__teleflixMtprotoMsgCache = new Map();
   }
   return globalMtproto.__teleflixMtprotoMsgCache;
+}
+
+function getInflightMsgMap(): Map<string, Promise<CachedMtprotoMessage>> {
+  if (!globalMtproto.__teleflixMtprotoMsgInflight) {
+    globalMtproto.__teleflixMtprotoMsgInflight = new Map();
+  }
+  return globalMtproto.__teleflixMtprotoMsgInflight;
 }
 
 function getChunkCache(): Map<string, CachedChunkEntry> {
@@ -421,12 +485,15 @@ export function clearMtprotoRuntime(): void {
   getPendingAuthMap().clear();
   persistPendingAuthMap();
   getMsgCache().clear();
+  getInflightMsgMap().clear();
   getThumbCache().clear();
   getInflightThumbMap().clear();
   getChunkCache().clear();
   getInflightChunkMap().clear();
   globalMtproto.__teleflixMtprotoChunkCacheBytes = 0;
   globalMtproto.__teleflixMtprotoWarmedVideos?.clear();
+  globalMtproto.__teleflixMtprotoWarmingPromise = null;
+  globalMtproto.__teleflixMtprotoActiveOps = 0;
 }
 
 function resetMtprotoSocketOnly(failedClient?: TelegramClient | null): void {
@@ -441,6 +508,119 @@ function resetMtprotoSocketOnly(failedClient?: TelegramClient | null): void {
   globalMtproto.__teleflixMtprotoClient = null;
   globalMtproto.__teleflixMtprotoClientKey = undefined;
   globalMtproto.__teleflixMtprotoLastActiveAt = undefined;
+}
+
+interface GramJsClientInternals {
+  _exportedSenderPromises?: Map<number, Promise<unknown>>;
+  _exportedSenderReleaseTimeouts?: Map<number, ReturnType<typeof setTimeout>>;
+  _cleanupExportedSender?: (dcId: number) => Promise<void>;
+}
+
+interface GramJsSenderLike {
+  isConnected?: () => boolean;
+  isConnecting?: boolean;
+  userDisconnected?: boolean;
+  _disconnected?: boolean;
+  disconnect?: () => Promise<void>;
+}
+
+function clearExportedReleaseTimeout(client: TelegramClient, dcId: number): void {
+  const internals = client as unknown as GramJsClientInternals;
+  const timer = internals._exportedSenderReleaseTimeouts?.get(dcId);
+  if (timer) {
+    clearTimeout(timer);
+    internals._exportedSenderReleaseTimeouts?.delete(dcId);
+  }
+}
+
+async function invalidateMediaSender(client: TelegramClient, dcId: number): Promise<void> {
+  if (!dcId) return;
+  const internals = client as unknown as GramJsClientInternals;
+  clearExportedReleaseTimeout(client, dcId);
+  const existingPromise = internals._exportedSenderPromises?.get(dcId);
+  internals._exportedSenderPromises?.delete(dcId);
+  if (internals._cleanupExportedSender) {
+    try {
+      await internals._cleanupExportedSender(dcId);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  if (existingPromise) {
+    try {
+      const sender = (await Promise.race([
+        existingPromise,
+        Promise.resolve(null),
+      ])) as GramJsSenderLike | null;
+      if (sender?.disconnect) {
+        await sender.disconnect();
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function getHealthyMediaSender(
+  client: TelegramClient,
+  dcId: number,
+  forceReconnect = false
+) {
+  if (!globalMtproto.__teleflixMtprotoSenderLocks) {
+    globalMtproto.__teleflixMtprotoSenderLocks = new WeakMap();
+  }
+  let clientLocks = globalMtproto.__teleflixMtprotoSenderLocks.get(client);
+  if (!clientLocks) {
+    clientLocks = new Map();
+    globalMtproto.__teleflixMtprotoSenderLocks.set(client, clientLocks);
+  }
+
+  const prevLock = clientLocks.get(dcId) || Promise.resolve();
+  const nextLock = prevLock
+    .catch(() => {})
+    .then(async () => {
+      const internals = client as unknown as GramJsClientInternals;
+      if (forceReconnect) {
+        await invalidateMediaSender(client, dcId);
+      } else {
+        const existingPromise = internals._exportedSenderPromises?.get(dcId);
+        if (existingPromise) {
+          try {
+            const existingSender = (await existingPromise) as GramJsSenderLike | null;
+            if (
+              existingSender &&
+              existingSender.isConnected?.() &&
+              !existingSender.userDisconnected &&
+              !existingSender._disconnected
+            ) {
+              clearExportedReleaseTimeout(client, dcId);
+              return existingSender;
+            }
+          } catch {
+            // Re-borrow below
+          }
+          await invalidateMediaSender(client, dcId);
+        }
+      }
+
+      const sender = await withTimeout(
+        client.getSender(dcId),
+        18000,
+        'Connecting to Telegram media DC timed out (TIMEOUT).'
+      );
+      // Cancel GramJS 30s exported-sender auto-disconnect timer that kills parallel streams mid-flight
+      clearExportedReleaseTimeout(client, dcId);
+      return sender;
+    });
+
+  clientLocks.set(dcId, nextLock);
+  try {
+    return (await nextLock) as Awaited<ReturnType<TelegramClient['getSender']>>;
+  } finally {
+    if (clientLocks.get(dcId) === nextLock) {
+      clientLocks.delete(dcId);
+    }
+  }
 }
 
 function createBaseClient(sessionStr: string, apiId: number, apiHash: string): TelegramClient {
@@ -505,15 +685,21 @@ export async function getConnectedMtprotoClient(): Promise<TelegramClient> {
     isMtprotoClientHealthy(existing) &&
     globalMtproto.__teleflixMtprotoClientKey === key
   ) {
+    const activeOps = globalMtproto.__teleflixMtprotoActiveOps || 0;
     const idleMs = Date.now() - (globalMtproto.__teleflixMtprotoLastActiveAt || 0);
-    if (idleMs <= IDLE_HEALTH_CHECK_MS) {
+    // Never run an idle health ping while sibling streams or syncs are actively using the client
+    if (idleMs <= IDLE_HEALTH_CHECK_MS || activeOps > 0) {
       return existing;
     }
     const alive = await pingMtprotoClient(existing);
     if (alive && isMtprotoClientHealthy(existing)) {
       return existing;
     }
-    resetMtprotoSocketOnly(existing);
+    if ((globalMtproto.__teleflixMtprotoActiveOps || 0) === 0 || !isMtprotoClientHealthy(existing)) {
+      resetMtprotoSocketOnly(existing);
+    } else if (isMtprotoClientHealthy(existing)) {
+      return existing;
+    }
   }
 
   if (globalMtproto.__teleflixMtprotoConnecting) {
@@ -1286,42 +1472,59 @@ async function getCachedOrFetchMessage(
     return existing;
   }
 
-  const entity = await withTimeout(
-    client.getEntity(resolveEntityTarget(channel)),
-    20000,
-    'Resolving Telegram channel timed out (TIMEOUT).'
-  );
-  const messages = await withTimeout(
-    client.getMessages(entity, { ids: [msgId] }),
-    20000,
-    'Fetching Telegram message metadata timed out (TIMEOUT).'
-  );
-  const msg = messages[0];
-  if (!(msg instanceof Api.Message)) {
-    const creds = getMtprotoCredentials();
-    if (creds.mode === 'bot') {
-      throw new Error(
-        'Your Telegram Bot could not access this video. Make sure the Bot is an Admin of the channel, or sign in with Phone + OTP under Channel Settings → 2GB+ Stream to play from any channel.'
-      );
+  const inflightMap = getInflightMsgMap();
+  if (!forceRefresh) {
+    const inflight = inflightMap.get(key);
+    if (inflight) {
+      return inflight;
     }
-    throw new Error('Telegram message could not be found via MTProto.');
   }
 
-  const videoInfo = extractVideoDocFromMessage(msg);
-  if (!videoInfo) {
-    throw new Error('This Telegram message does not contain a streamable video.');
-  }
+  const fetchPromise = trackActiveOp(async () => {
+    const entity = await withTimeout(
+      client.getEntity(resolveEntityTarget(channel)),
+      20000,
+      'Resolving Telegram channel timed out (TIMEOUT).'
+    );
+    const messages = await withTimeout(
+      client.getMessages(entity, { ids: [msgId] }),
+      20000,
+      'Fetching Telegram message metadata timed out (TIMEOUT).'
+    );
+    const msg = messages[0];
+    if (!(msg instanceof Api.Message)) {
+      const creds = getMtprotoCredentials();
+      if (creds.mode === 'bot') {
+        throw new Error(
+          'Your Telegram Bot could not access this video. Make sure the Bot is an Admin of the channel, or sign in with Phone + OTP under Channel Settings → 2GB+ Stream to play from any channel.'
+        );
+      }
+      throw new Error('Telegram message could not be found via MTProto.');
+    }
 
-  const entry: CachedMtprotoMessage = {
-    message: msg,
-    doc: videoInfo.doc,
-    fileSize: Number(videoInfo.doc.size),
-    mimeType: videoInfo.mimeType,
-    fileName: videoInfo.fileName,
-    fetchedAt: Date.now(),
-  };
-  getMsgCache().set(key, entry);
-  return entry;
+    const videoInfo = extractVideoDocFromMessage(msg);
+    if (!videoInfo) {
+      throw new Error('This Telegram message does not contain a streamable video.');
+    }
+
+    const entry: CachedMtprotoMessage = {
+      message: msg,
+      doc: videoInfo.doc,
+      fileSize: Number(videoInfo.doc.size),
+      mimeType: videoInfo.mimeType,
+      fileName: videoInfo.fileName,
+      fetchedAt: Date.now(),
+    };
+    getMsgCache().set(key, entry);
+    return entry;
+  }).finally(() => {
+    if (inflightMap.get(key) === fetchPromise) {
+      inflightMap.delete(key);
+    }
+  });
+
+  inflightMap.set(key, fetchPromise);
+  return fetchPromise;
 }
 
 async function fetchAlignedDocChunkDirect(params: {
@@ -1338,36 +1541,44 @@ async function fetchAlignedDocChunkDirect(params: {
   let activeClient = params.client;
   let activeCached = params.cached;
   let activeDcId = activeCached.doc.dcId;
+  let forceMediaReconnect = false;
 
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      if (!isMtprotoClientHealthy(activeClient)) {
-        resetMtprotoSocketOnly(activeClient);
-        activeClient = await getConnectedMtprotoClient();
-      }
-      const doc = activeCached.doc;
-      const sender = await withTimeout(
-        activeClient.getSender(activeDcId),
-        18000,
-        'Connecting to Telegram media DC timed out (TIMEOUT).'
-      );
-      const location = new Api.InputDocumentFileLocation({
-        id: doc.id,
-        accessHash: doc.accessHash,
-        fileReference: doc.fileReference,
-        thumbSize: '',
-      });
-      const result = await withTimeout(
-        activeClient.invokeWithSender(
-          new Api.upload.GetFile({
-            location,
-            offset: helpers.returnBigInt(params.alignedOffset),
-            limit: CHUNK_SIZE_BYTES,
-          }),
-          sender
-        ),
-        22000,
-        'Downloading Telegram video chunk timed out (TIMEOUT).'
+      const result = await getChunkSemaphore().run(() =>
+        trackActiveOp(async () => {
+          if (!isMtprotoClientHealthy(activeClient)) {
+            resetMtprotoSocketOnly(activeClient);
+            activeClient = await getConnectedMtprotoClient();
+          }
+          const doc = activeCached.doc;
+          const sender = await getHealthyMediaSender(
+            activeClient,
+            activeDcId,
+            forceMediaReconnect
+          );
+          forceMediaReconnect = false;
+          const location = new Api.InputDocumentFileLocation({
+            id: doc.id,
+            accessHash: doc.accessHash,
+            fileReference: doc.fileReference,
+            thumbSize: '',
+          });
+          const res = await withTimeout(
+            activeClient.invokeWithSender(
+              new Api.upload.GetFile({
+                location,
+                offset: helpers.returnBigInt(params.alignedOffset),
+                limit: CHUNK_SIZE_BYTES,
+              }),
+              sender
+            ),
+            22000,
+            'Downloading Telegram video chunk timed out (TIMEOUT).'
+          );
+          clearExportedReleaseTimeout(activeClient, activeDcId);
+          return res;
+        })
       );
 
       if (result instanceof Api.upload.FileCdnRedirect) {
@@ -1422,9 +1633,16 @@ async function fetchAlignedDocChunkDirect(params: {
       }
 
       if (attempt < 3 && isMtprotoTimeoutOrConnectionError(err)) {
-        resetMtprotoSocketOnly(activeClient);
-        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
-        activeClient = await getConnectedMtprotoClient();
+        if (!isMtprotoClientHealthy(activeClient)) {
+          resetMtprotoSocketOnly(activeClient);
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+          activeClient = await getConnectedMtprotoClient();
+        } else {
+          // Only refresh this media DC sender; keep main client and other DC streams running uninterrupted
+          await invalidateMediaSender(activeClient, activeDcId);
+          forceMediaReconnect = true;
+          await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+        }
         continue;
       }
 
@@ -1483,10 +1701,13 @@ function warmAheadChunks(params: {
   nextOffset: number;
   rangeEnd: number;
   fileSize: number;
+  signal?: AbortSignal;
 }): void {
+  if (params.signal?.aborted) return;
   const maxEnd = Math.min(params.rangeEnd, params.fileSize - 1);
   let aligned = Math.floor(params.nextOffset / CHUNK_SIZE_BYTES) * CHUNK_SIZE_BYTES;
   for (let i = 0; i < PREFETCH_AHEAD_CHUNKS; i += 1) {
+    if (params.signal?.aborted) break;
     if (aligned > maxEnd || aligned >= params.fileSize) break;
     const key = `${params.channel}:${params.msgId}:${aligned}`;
     if (!getCachedChunk(key) && !getInflightChunkMap().has(key)) {
@@ -1533,53 +1754,75 @@ export async function streamMtprotoMessageMedia(params: {
     const inflightThumbs = getInflightThumbMap();
     let thumbPromise = inflightThumbs.get(thumbKey);
     if (!thumbPromise) {
-      thumbPromise = (async () => {
-        let client = await getConnectedMtprotoClient();
-        let cached: CachedMtprotoMessage;
-        try {
-          cached = await getCachedOrFetchMessage(client, params.channel, params.msgId);
-        } catch (err) {
-          if (isMtprotoTimeoutOrConnectionError(err)) {
-            resetMtprotoSocketOnly(client);
-            client = await getConnectedMtprotoClient();
-            cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
-          } else {
-            throw err;
-          }
-        }
+      thumbPromise = getThumbSemaphore()
+        .run(() =>
+          trackActiveOp(async () => {
+            let client = await getConnectedMtprotoClient();
+            let cached: CachedMtprotoMessage;
+            try {
+              cached = await getCachedOrFetchMessage(client, params.channel, params.msgId);
+            } catch (err) {
+              if (isMtprotoTimeoutOrConnectionError(err)) {
+                if (!isMtprotoClientHealthy(client)) {
+                  resetMtprotoSocketOnly(client);
+                  client = await getConnectedMtprotoClient();
+                }
+                cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
+              } else {
+                throw err;
+              }
+            }
 
-        const thumbs = cached.doc.thumbs || [];
-        const thumbIndex = Math.max(0, thumbs.length - 1);
-        let buf: string | Buffer | undefined;
-        try {
-          buf = await withTimeout(
-            client.downloadMedia(cached.message, { thumb: thumbIndex }),
-            20000,
-            'Downloading Telegram thumbnail timed out (TIMEOUT).'
-          );
-        } catch (err) {
-          if (isMtprotoTimeoutOrConnectionError(err)) {
-            resetMtprotoSocketOnly(client);
-            client = await getConnectedMtprotoClient();
-            cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
-            buf = await withTimeout(
-              client.downloadMedia(cached.message, { thumb: thumbIndex }),
-              20000,
-              'Downloading Telegram thumbnail timed out (TIMEOUT).'
-            );
-          } else {
-            throw err;
-          }
-        }
-        if (!Buffer.isBuffer(buf) || buf.length === 0) {
-          throw new Error('No thumbnail available for this video.');
-        }
-        globalMtproto.__teleflixMtprotoLastActiveAt = Date.now();
-        putCachedThumb(thumbKey, buf);
-        return buf;
-      })().finally(() => {
-        inflightThumbs.delete(thumbKey);
-      });
+            const thumbs = cached.doc.thumbs || [];
+            const thumbIndex = Math.max(0, thumbs.length - 1);
+            const docDcId = cached.doc.dcId;
+            let buf: string | Buffer | undefined;
+            try {
+              if (docDcId) {
+                await getHealthyMediaSender(client, docDcId);
+              }
+              buf = await withTimeout(
+                client.downloadMedia(cached.message, { thumb: thumbIndex }),
+                20000,
+                'Downloading Telegram thumbnail timed out (TIMEOUT).'
+              );
+              if (docDcId) {
+                clearExportedReleaseTimeout(client, docDcId);
+              }
+            } catch (err) {
+              if (isMtprotoTimeoutOrConnectionError(err)) {
+                if (!isMtprotoClientHealthy(client)) {
+                  resetMtprotoSocketOnly(client);
+                  client = await getConnectedMtprotoClient();
+                } else if (docDcId) {
+                  await invalidateMediaSender(client, docDcId);
+                }
+                cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
+                if (cached.doc.dcId) {
+                  await getHealthyMediaSender(client, cached.doc.dcId, true);
+                }
+                buf = await withTimeout(
+                  client.downloadMedia(cached.message, { thumb: thumbIndex }),
+                  20000,
+                  'Downloading Telegram thumbnail timed out (TIMEOUT).'
+                );
+                if (cached.doc.dcId) {
+                  clearExportedReleaseTimeout(client, cached.doc.dcId);
+                }
+              } else {
+                throw err;
+              }
+            }
+            if (!Buffer.isBuffer(buf) || buf.length === 0) {
+              throw new Error('No thumbnail available for this video.');
+            }
+            putCachedThumb(thumbKey, buf);
+            return buf;
+          })
+        )
+        .finally(() => {
+          inflightThumbs.delete(thumbKey);
+        });
       inflightThumbs.set(thumbKey, thumbPromise);
     }
 
@@ -1601,8 +1844,10 @@ export async function streamMtprotoMessageMedia(params: {
     cached = await getCachedOrFetchMessage(client, params.channel, params.msgId);
   } catch (err) {
     if (isMtprotoTimeoutOrConnectionError(err)) {
-      resetMtprotoSocketOnly(client);
-      client = await getConnectedMtprotoClient();
+      if (!isMtprotoClientHealthy(client)) {
+        resetMtprotoSocketOnly(client);
+        client = await getConnectedMtprotoClient();
+      }
       cached = await getCachedOrFetchMessage(client, params.channel, params.msgId, true);
     } else {
       throw err;
@@ -1713,6 +1958,7 @@ export async function streamMtprotoMessageMedia(params: {
               nextOffset: firstAlignedOffset + CHUNK_SIZE_BYTES,
               rangeEnd: end,
               fileSize,
+              signal: params.signal,
             });
           }
           return;
@@ -1741,6 +1987,7 @@ export async function streamMtprotoMessageMedia(params: {
               nextOffset: alignedOffset + CHUNK_SIZE_BYTES,
               rangeEnd: end,
               fileSize,
+              signal: params.signal,
             });
           }
 
@@ -1846,20 +2093,37 @@ export async function warmMtprotoVideo(params: {
 
 export async function warmMtprotoVideosInBackground(videos: VideoItem[]): Promise<void> {
   if (!getMtprotoStatus().connected) return;
-  const targets = videos
-    .filter((v) => v.sourceType === 'telegram-mtproto' && v.videoUrl.includes('channel='))
-    .slice(0, 2);
-
-  for (const v of targets) {
-    try {
-      const urlObj = new URL(v.videoUrl, 'http://localhost');
-      const channel = urlObj.searchParams.get('channel') || '';
-      const msgId = Number.parseInt(urlObj.searchParams.get('msgId') || '0', 10);
-      if (channel && Number.isFinite(msgId) && msgId > 0) {
-        await warmMtprotoVideo({ channel, msgId });
-      }
-    } catch {
-      // ignore invalid entries
-    }
+  if (globalMtproto.__teleflixMtprotoWarmingPromise) {
+    return globalMtproto.__teleflixMtprotoWarmingPromise;
   }
+
+  const runPromise = (async () => {
+    const targets = videos
+      .filter((v) => v.sourceType === 'telegram-mtproto' && v.videoUrl.includes('channel='))
+      .slice(0, 2);
+
+    for (const v of targets) {
+      // Yield to active user playback or thumbnail bursts
+      if ((globalMtproto.__teleflixMtprotoActiveOps || 0) >= 3) {
+        break;
+      }
+      try {
+        const urlObj = new URL(v.videoUrl, 'http://localhost');
+        const channel = urlObj.searchParams.get('channel') || '';
+        const msgId = Number.parseInt(urlObj.searchParams.get('msgId') || '0', 10);
+        if (channel && Number.isFinite(msgId) && msgId > 0) {
+          await warmMtprotoVideo({ channel, msgId });
+        }
+      } catch {
+        // ignore invalid entries
+      }
+    }
+  })().finally(() => {
+    if (globalMtproto.__teleflixMtprotoWarmingPromise === runPromise) {
+      globalMtproto.__teleflixMtprotoWarmingPromise = null;
+    }
+  });
+
+  globalMtproto.__teleflixMtprotoWarmingPromise = runPromise;
+  return runPromise;
 }

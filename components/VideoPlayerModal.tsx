@@ -65,6 +65,7 @@ function VideoPlayerInner({
   const resumeOverrideRef = useRef<number | null>(null);
   const autoRecoveryCountRef = useRef<number>(0);
   const lastRecoveryTimeRef = useRef<number>(0);
+  const hasLoadedMetadataRef = useRef<boolean>(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
@@ -421,11 +422,20 @@ function VideoPlayerInner({
               onSeeking={() => setIsBuffering(true)}
               onCanPlay={() => setIsBuffering(false)}
               onPlaying={() => {
+                if (autoRetryTimerRef.current) {
+                  clearTimeout(autoRetryTimerRef.current);
+                  autoRetryTimerRef.current = null;
+                }
                 setIsBuffering(false);
                 setIsPlaying(true);
                 wakeHud();
               }}
               onLoadedMetadata={(e) => {
+                hasLoadedMetadataRef.current = true;
+                if (autoRetryTimerRef.current) {
+                  clearTimeout(autoRetryTimerRef.current);
+                  autoRetryTimerRef.current = null;
+                }
                 const el = e.currentTarget;
                 const d = Number.isFinite(el.duration) ? el.duration : video.durationSeconds;
                 setDuration(d);
@@ -508,19 +518,21 @@ function VideoPlayerInner({
                 const videoEl = e.currentTarget;
                 const mediaErrCode = videoEl.error?.code;
                 const currentPos = Math.max(lastKnownTimeRef.current, videoEl.currentTime || 0);
+                const streamWasActive = hasLoadedMetadataRef.current || currentPos > 0.5;
                 const fallbackMsg =
                   'This video stream could not be decoded directly in your browser.';
 
-                const triggerAutoRecover = () => {
-                  if (autoRecoveryCountRef.current >= 2) return false;
+                const triggerAutoRecover = (maxRetries = 3) => {
+                  if (autoRecoveryCountRef.current >= maxRetries) return false;
                   autoRecoveryCountRef.current += 1;
+                  const attemptNum = autoRecoveryCountRef.current;
                   lastRecoveryTimeRef.current = currentPos;
                   resumeOverrideRef.current = currentPos > 0.5 ? currentPos : null;
                   setIsBuffering(true);
                   if (autoRetryTimerRef.current) clearTimeout(autoRetryTimerRef.current);
                   autoRetryTimerRef.current = setTimeout(() => {
                     setRetryCount((c) => c + 1);
-                  }, 700);
+                  }, 600 * attemptNum);
                   return true;
                 };
 
@@ -533,7 +545,7 @@ function VideoPlayerInner({
                       const isTransientStatus =
                         res.status === 502 || res.status === 503 || res.status === 504;
                       if (!res.ok && res.status !== 206) {
-                        if (isTransientStatus && triggerAutoRecover()) {
+                        if (isTransientStatus && triggerAutoRecover(3)) {
                           return;
                         }
                         setIsBuffering(false);
@@ -549,7 +561,15 @@ function VideoPlayerInner({
                         } else {
                           setMediaError(fallbackMsg);
                         }
-                      } else if (mediaErrCode === 2 && triggerAutoRecover()) {
+                      } else if (
+                        (mediaErrCode === 2 || streamWasActive) &&
+                        triggerAutoRecover(3)
+                      ) {
+                        return;
+                      } else if (
+                        (mediaErrCode === 3 || mediaErrCode === 4) &&
+                        triggerAutoRecover(1)
+                      ) {
                         return;
                       } else if (mediaErrCode === 3 || mediaErrCode === 4) {
                         setIsBuffering(false);
@@ -562,14 +582,14 @@ function VideoPlayerInner({
                       }
                     })
                     .catch(() => {
-                      if (!triggerAutoRecover()) {
+                      if (!triggerAutoRecover(3)) {
                         setIsBuffering(false);
                         setMediaError(
                           'Connection interrupted while streaming this video. Click Retry Stream to resume.'
                         );
                       }
                     });
-                } else if (mediaErrCode === 2 && triggerAutoRecover()) {
+                } else if ((mediaErrCode === 2 || streamWasActive) && triggerAutoRecover(3)) {
                   return;
                 } else {
                   setIsBuffering(false);

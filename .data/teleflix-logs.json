@@ -1,16 +1,5 @@
 [
   {
-    "id": "899a0da0-af35-4e71-9763-6190e9cc4c48",
-    "timestamp": "2026-12-16T11:34:22.942Z",
-    "category": "stream",
-    "status": "warn",
-    "action": "MTProto Stream Unavailable",
-    "detail": "Requested post #1 while MTProto session is disconnected.",
-    "channel": "@testchannel",
-    "httpStatus": 503,
-    "durationMs": 1
-  },
-  {
     "id": "b4627675-1981-471c-a600-4bcb55720226",
     "timestamp": "2026-12-16T10:16:40.394Z",
     "category": "sync",

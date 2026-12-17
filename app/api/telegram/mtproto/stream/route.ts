@@ -93,6 +93,9 @@ export async function GET(req: NextRequest) {
       headers: result.headers,
     });
   } catch (error) {
+    if (req.signal.aborted) {
+      return new NextResponse(null, { status: 499 });
+    }
     const rawMsg = error instanceof Error ? error.message : String(error);
     const msg = redactSensitiveTokens(rawMsg);
     const isTimeout = msg.toUpperCase().includes('TIMEOUT');
