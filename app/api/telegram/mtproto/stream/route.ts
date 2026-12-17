@@ -5,6 +5,7 @@ import {
   streamMtprotoMessageMedia,
   warmMtprotoVideo,
 } from '@/lib/mtproto-client';
+import { tryServePublicPostFallback } from '@/lib/public-media-proxy';
 import { redactSensitiveTokens } from '@/lib/security';
 import { normalizeChannelInput } from '@/lib/telegram-parser';
 
@@ -14,6 +15,7 @@ export async function GET(req: NextRequest) {
   const msgIdRaw = req.nextUrl.searchParams.get('msgId')?.trim() || '';
   const kind = req.nextUrl.searchParams.get('kind') === 'thumb' ? 'thumb' : 'video';
   const isWarmOnly = req.nextUrl.searchParams.get('warm') === '1';
+  const rangeHeader = req.headers.get('range');
 
   try {
     const msgId = Number.parseInt(msgIdRaw, 10);
@@ -36,12 +38,36 @@ export async function GET(req: NextRequest) {
       if (isWarmOnly) {
         return NextResponse.json({ ok: false, warming: false }, { status: 200 });
       }
+
+      // If this is a public @username channel, seamlessly fall back to public Telegram CDN preview
+      if (!channelCheck.isNumericId) {
+        const publicFallback = await tryServePublicPostFallback({
+          channelHandle: channelCheck.handle,
+          msgId,
+          kind,
+          rangeHeader,
+          signal: req.signal,
+        });
+        if (publicFallback.response) {
+          return publicFallback.response;
+        }
+        if (publicFallback.tooBig && kind === 'video') {
+          return NextResponse.json(
+            {
+              error:
+                'This video exceeds Telegram’s 20 MB public preview limit and requires an active 2GB+ MTProto session. Connect MTProto in Admin (/admin) → API & Session Settings.',
+            },
+            { status: 503 }
+          );
+        }
+      }
+
       if (kind === 'video') {
         void recordActivityLog({
           category: 'stream',
           status: 'warn',
-          action: 'MTProto Stream Unavailable',
-          detail: `Requested post #${msgId} while MTProto session is disconnected.`,
+          action: 'MTProto Stream Needs Sign-In',
+          detail: `Post #${msgId} requires an active 2GB+ MTProto session in Admin (/admin).`,
           channel: channelCheck.handle,
           httpStatus: 503,
           durationMs: Date.now() - startedAt,
@@ -49,7 +75,8 @@ export async function GET(req: NextRequest) {
       }
       return NextResponse.json(
         {
-          error: 'This video stream is currently unavailable. Please try again later.',
+          error:
+            '2GB+ MTProto session is disconnected. Open Admin (/admin) → API & Session Settings to connect.',
         },
         { status: 503 }
       );
@@ -60,7 +87,6 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ ok: true, warming: true }, { status: 202 });
     }
 
-    const rangeHeader = req.headers.get('range');
     const result = await streamMtprotoMessageMedia({
       channel: channelCheck.handle,
       msgId,

@@ -168,6 +168,17 @@ function ensureMtprotoLoaded(): void {
     globalMtproto.__teleflixMtprotoEnvBypass =
       typeof stored.envBypass === 'boolean' ? stored.envBypass : undefined;
   }
+
+  if (
+    !globalMtproto.__teleflixMtprotoEnvBypass &&
+    !globalMtproto.__teleflixMtprotoSession &&
+    !globalMtproto.__teleflixMtprotoBotToken
+  ) {
+    const runtime = readStorageJsonSync<{ botToken?: string }>('teleflix-runtime.json');
+    if (typeof runtime?.botToken === 'string' && runtime.botToken.trim()) {
+      globalMtproto.__teleflixMtprotoBotToken = runtime.botToken.trim();
+    }
+  }
 }
 
 function persistMtprotoCredentials(): void {
